@@ -1,0 +1,1645 @@
+---
+title: "3. Spectral & environmental covariates"
+subtitle: "MODIS NDVI/EVI/LST · ERA5-Land · Landsat NDWI/TCW · VIIRS NTL"
+---
+
+## Load Libraries
+
+```{r libraries, warning=FALSE, message=FALSE}
+library(terra)
+library(tmap)
+library(ggplot2)
+library(exactextractr)
+library(sf)
+library(dplyr)
+library(tidyr)
+library(readr)
+library(scales)
+library(knitr)        # for kable() — QGIS symbology reference table
+```
+
+## Configuration
+
+File naming conventions confirmed from GEE exports:
+
+- **NDVI / EVI** : `kaltim_{VAR}_{YYYY}_{MM}_{TILE}.tif`  (e.g. `kaltim_NDVI_2023_08_NW.tif`)
+- **LST**        : `kaltim_LST_Day_{YYYY}_{MM}_{TILE}.tif` / `kaltim_LST_Night_{YYYY}_{MM}_{TILE}.tif`
+- **ERA5**       : `ERA5_AtmVars_{TILE}_{YYYY}_{MM}.tif`  (tile precedes year/month)
+- **NDWI / TCW** : `{VAR}_DryS_{YYYY}_{TILE}.tif`          (dry-season annual composite)
+- **NTL**        : `NTL_Annual_{YYYY}_{TILE}.tif`
+
+```{r config}
+WORKDIR <- getwd()
+
+# ── Input directories ──────────────────────────────────────────────────────────
+NDVI_DIR  <- paste0(WORKDIR, "/data/base/rst/ndvi/")   # kaltim_NDVI_{YYYY}_{MM}_{TILE}.tif
+EVI_DIR   <- paste0(WORKDIR, "/data/base/rst/evi/")    # kaltim_EVI_{YYYY}_{MM}_{TILE}.tif
+LST_DIR   <- paste0(WORKDIR, "/data/base/rst/lst/")    # kaltim_LST_Day_{YYYY}_{MM}_{TILE}.tif
+                                                        # kaltim_LST_Night_{YYYY}_{MM}_{TILE}.tif
+                                                        # (Day and Night tiles in same folder)
+ERA5_DIR  <- paste0(WORKDIR, "/data/base/rst/era5/")   # ERA5_AtmVars_{TILE}_{YYYY}_{MM}.tif
+NDWI_DIR  <- paste0(WORKDIR, "/data/base/rst/ndwi/")   # NDWI_DryS_{YYYY}_{TILE}.tif
+TCW_DIR   <- paste0(WORKDIR, "/data/base/rst/tcw/")    # TCW_DryS_{YYYY}_{TILE}.tif
+NTL_DIR   <- paste0(WORKDIR, "/data/base/rst/ntl/")    # NTL_Annual_{YYYY}_{TILE}.tif
+
+# ── Output directories ─────────────────────────────────────────────────────────
+OUT_CSV   <- paste0(WORKDIR, "/data/output/csv/")
+OUT_RDS   <- paste0(WORKDIR, "/data/output/rds/")
+OUT_TIF   <- paste0(WORKDIR, "/data/output/tif/")
+
+# ── Shapefiles ─────────────────────────────────────────────────────────────────
+DISTRICT_SHP    <- paste0(WORKDIR, "/data/base/kaltim_kabkot_kemendagri_2024.shp")
+SUBDISTRICT_SHP <- paste0(WORKDIR, "/data/base/Kaltim_Kec_Kemendagri_2024.shp")
+
+# ── Column names ───────────────────────────────────────────────────────────────
+DIST_NAME_COL    <- "nama_kab"   # ⚠ verify after loading districts
+SUBDIST_NAME_COL <- "nama_kec"   # ⚠ verify after loading subdistricts
+
+# ── Study period ───────────────────────────────────────────────────────────────
+YEAR_START     <- 2015
+YEAR_END       <- 2025
+YEARS_BEFORE   <- 2015:2021       # pre-IKN period for change analysis
+YEARS_AFTER    <- 2022:2024       # post-IKN period
+SNAPSHOT_YEAR  <- 2023
+SNAPSHOT_MONTH <- 8               # August 2023 for monthly variables
+REF_RES_DEG    <- 0.01            # ~1.1 km reference grid (matches CHIRPS/TC script)
+REF_CRS        <- "EPSG:4326"
+
+IKN_DISTRICTS  <- c("Penajam Paser Utara", "Kutai Kartanegara")
+
+# ── ERA5 band order (must match GEE export band sequence) ─────────────────────
+# Confirmed from TIF metadata: Band 1=temp, 2=dewpoint, 3=RH
+ERA5_BANDS <- c("temperature_celsius", "dewpoint_celsius", "relative_humidity")
+```
+
+## Helper Functions
+
+```{r functions}
+# ── Shared helpers → R/fn_preprocess.R ──────────────────────────────────────
+# mosaic_tiles(), crop_mask(), extract_stats(), make_ref_raster(),
+# check_tiles(), save_as_tif(), compute_change()
+fn_pp <- c("R/fn_preprocess.R", "../R/fn_preprocess.R",
+           "inla_pipeline/R/fn_preprocess.R")
+source(fn_pp[file.exists(fn_pp)][1])
+
+# ── Tile catalogue: NDVI / EVI naming ─────────────────────────────────────────
+# Pattern: kaltim_{VAR}_{YYYY}_{MM}_{TILE}.tif
+build_catalog_kaltim <- function(dir, pattern,
+                                  year_start = YEAR_START,
+                                  year_end   = YEAR_END) {
+  files <- list.files(dir, pattern = pattern, full.names = TRUE)
+  if (length(files) == 0)
+    stop("No files found in: ", dir, "\n  Pattern: ", pattern)
+
+  data.frame(path = files) |>
+    mutate(
+      fname      = basename(path),
+      tile       = sub(".*_(NW|NE|SW|SE)\\.tif$",           "\\1", fname),
+      year       = as.integer(sub(".*_(\\d{4})_\\d{2}_(NW|NE|SW|SE)\\.tif$", "\\1", fname)),
+      month      = as.integer(sub(".*_\\d{4}_(\\d{2})_(NW|NE|SW|SE)\\.tif$", "\\1", fname)),
+      year_month = paste0(year, "_", sprintf("%02d", month))
+    ) |>
+    filter(year >= year_start, year <= year_end) |>
+    arrange(year, month, tile)
+}
+
+# ── Tile catalogue: ERA5 naming ────────────────────────────────────────────────
+# Pattern: ERA5_AtmVars_{TILE}_{YYYY}_{MM}.tif  (tile before year/month)
+build_catalog_era5 <- function(dir,
+                                year_start = YEAR_START,
+                                year_end   = YEAR_END) {
+  files <- list.files(
+    dir,
+    pattern  = "ERA5_AtmVars_(NW|NE|SW|SE)_\\d{4}_\\d{2}\\.tif$",
+    full.names = TRUE
+  )
+  if (length(files) == 0)
+    stop("No ERA5 files found in: ", dir,
+         "\n  Expected: ERA5_AtmVars_{TILE}_{YYYY}_{MM}.tif")
+
+  data.frame(path = files) |>
+    mutate(
+      fname      = basename(path),
+      tile       = sub("ERA5_AtmVars_(NW|NE|SW|SE)_.*",       "\\1", fname),
+      year       = as.integer(sub(".*_(\\d{4})_\\d{2}\\.tif$","\\1", fname)),
+      month      = as.integer(sub(".*_\\d{4}_(\\d{2})\\.tif$","\\1", fname)),
+      year_month = paste0(year, "_", sprintf("%02d", month))
+    ) |>
+    filter(year >= year_start, year <= year_end) |>
+    arrange(year, month, tile)
+}
+
+# ── Tile catalogue: annual datasets (NDWI / TCW / NTL) ────────────────────────
+# Pattern: {PREFIX}_{SUFFIX}_{YYYY}_{TILE}.tif  (year before tile)
+build_catalog_annual <- function(dir, pattern,
+                                  year_start = YEAR_START,
+                                  year_end   = YEAR_END) {
+  files <- list.files(dir, pattern = pattern, full.names = TRUE)
+  if (length(files) == 0)
+    stop("No files found in: ", dir, "\n  Pattern: ", pattern)
+
+  data.frame(path = files) |>
+    mutate(
+      fname = basename(path),
+      tile  = sub(".*(NW|NE|SW|SE)\\.tif$",          "\\1", fname),
+      year  = as.integer(
+                sub(".*_(\\d{4})_(NW|NE|SW|SE)\\.tif$", "\\1", fname))
+    ) |>
+    filter(year >= year_start, year <= year_end) |>
+    arrange(year, tile)
+}
+
+# ── Extract monthly, single-band (NDVI, EVI) ──────────────────────────────────
+extract_monthly_sb <- function(cat_df, var_col,
+                                dist_sf, subdist_sf, boundary,
+                                dist_col, subdist_col) {
+  month_list <- sort(unique(cat_df$year_month))
+  message("  Extracting ", length(month_list), " months × 2 admin levels...")
+
+  results <- lapply(month_list, function(ym) {
+    files <- cat_df |> filter(year_month == ym) |> pull(path)
+    r     <- mosaic_tiles(files) |> crop_mask(boundary)
+    yr    <- as.integer(substr(ym, 1, 4))
+    mo    <- as.integer(substr(ym, 6, 7))
+
+    d <- data.frame(year = yr, month = mo,
+                    nm   = dist_sf[[dist_col]],
+                    val  = extract_stats(r, dist_sf))
+    names(d)[names(d) == "nm"]  <- dist_col
+    names(d)[names(d) == "val"] <- var_col
+
+    s <- data.frame(year = yr, month = mo,
+                    nm   = subdist_sf[[subdist_col]],
+                    val  = extract_stats(r, subdist_sf))
+    names(s)[names(s) == "nm"]  <- subdist_col
+    names(s)[names(s) == "val"] <- var_col
+
+    list(district = d, subdistrict = s)
+  })
+
+  list(
+    district    = bind_rows(lapply(results, `[[`, "district")),
+    subdistrict = bind_rows(lapply(results, `[[`, "subdistrict"))
+  )
+}
+
+# ── Extract monthly, 3-band ERA5 ──────────────────────────────────────────────
+# Extracts each of the 3 bands separately; band order must match ERA5_BANDS.
+extract_monthly_era5 <- function(cat_df, dist_sf, subdist_sf, boundary,
+                                  dist_col, subdist_col,
+                                  band_names = ERA5_BANDS) {
+  month_list <- sort(unique(cat_df$year_month))
+  message("  Extracting ", length(month_list), " months × ",
+          length(band_names), " bands × 2 admin levels...")
+
+  results <- lapply(month_list, function(ym) {
+    files <- cat_df |> filter(year_month == ym) |> pull(path)
+    r     <- mosaic_tiles(files) |> crop_mask(boundary)
+    yr    <- as.integer(substr(ym, 1, 4))
+    mo    <- as.integer(substr(ym, 6, 7))
+
+    # District: one column per band
+    d <- data.frame(year = yr, month = mo, nm = dist_sf[[dist_col]])
+    names(d)[names(d) == "nm"] <- dist_col
+    for (b in seq_along(band_names)) {
+      d[[band_names[b]]] <- extract_stats(r[[b]], dist_sf)
+    }
+
+    # Subdistrict: one column per band
+    s <- data.frame(year = yr, month = mo, nm = subdist_sf[[subdist_col]])
+    names(s)[names(s) == "nm"] <- subdist_col
+    for (b in seq_along(band_names)) {
+      s[[band_names[b]]] <- extract_stats(r[[b]], subdist_sf)
+    }
+
+    list(district = d, subdistrict = s)
+  })
+
+  list(
+    district    = bind_rows(lapply(results, `[[`, "district")),
+    subdistrict = bind_rows(lapply(results, `[[`, "subdistrict"))
+  )
+}
+
+# ── Extract annual, single-band (NDWI, TCW, NTL) ─────────────────────────────
+# ⚠ 30 m tiles (NDWI, TCW) may take several minutes per year.
+extract_annual_sb <- function(cat_df, var_col,
+                               dist_sf, subdist_sf, boundary,
+                               dist_col, subdist_col) {
+  year_list <- sort(unique(cat_df$year))
+  message("  Extracting ", length(year_list), " years × 2 admin levels...")
+
+  results <- lapply(year_list, function(yr) {
+    files <- cat_df |> filter(year == yr) |> pull(path)
+    r     <- mosaic_tiles(files) |> crop_mask(boundary)
+
+    d <- data.frame(year = yr,
+                    nm   = dist_sf[[dist_col]],
+                    val  = extract_stats(r, dist_sf))
+    names(d)[names(d) == "nm"]  <- dist_col
+    names(d)[names(d) == "val"] <- var_col
+
+    s <- data.frame(year = yr,
+                    nm   = subdist_sf[[subdist_col]],
+                    val  = extract_stats(r, subdist_sf))
+    names(s)[names(s) == "nm"]  <- subdist_col
+    names(s)[names(s) == "val"] <- var_col
+
+    list(district = d, subdistrict = s)
+  })
+
+  list(
+    district    = bind_rows(lapply(results, `[[`, "district")),
+    subdistrict = bind_rows(lapply(results, `[[`, "subdistrict"))
+  )
+}
+
+# ── Province-level aggregate (mean across districts per year-month) ────────────
+province_mean_monthly <- function(df, var_col) {
+  df |>
+    group_by(year, month) |>
+    summarise(prov_mean = mean(.data[[var_col]], na.rm = TRUE), .groups = "drop") |>
+    rename(!!var_col := prov_mean) |>
+    mutate(month_fct = factor(month, levels = 1:12, labels = month.abb))
+}
+
+# ── Monthly anomaly (departure from 2015–2025 climatology) ───────────────────
+compute_anomaly <- function(prov_df, var_col) {
+  clim <- prov_df |>
+    group_by(month) |>
+    summarise(clim = mean(.data[[var_col]], na.rm = TRUE), .groups = "drop")
+
+  prov_df |>
+    left_join(clim, by = "month") |>
+    mutate(anomaly = .data[[var_col]] - clim)
+}
+
+```
+
+## Load Boundaries
+
+```{r boundaries}
+message("Loading boundaries...")
+
+districts    <- st_read(DISTRICT_SHP,    quiet = TRUE)
+subdistricts <- st_read(SUBDISTRICT_SHP, quiet = TRUE)
+
+message("Districts    : ", nrow(districts),    " | cols: ",
+        paste(names(districts), collapse = ", "))
+message("Subdistricts : ", nrow(subdistricts), " | cols: ",
+        paste(names(subdistricts), collapse = ", "))
+# ⚠ Verify DIST_NAME_COL and SUBDIST_NAME_COL above match the column output.
+
+# Province boundary (dissolved) → used for crop/mask
+kaltim_boundary <- st_union(districts) |> vect()
+
+# Reference raster: 0.01° grid, used for all district-level TIF snapshots
+ref_r <- make_ref_raster(districts)
+message("Ref raster: res=", round(res(ref_r)[1], 4), "° | ",
+        nrow(ref_r), "×", ncol(ref_r), " cells")
+```
+
+---
+
+## QGIS Symbology Reference
+
+Recommended display settings for each covariate in QGIS:
+**Layer Properties → Symbology → Render type: Singleband pseudocolor → set Min / Max → Classify.**
+
+```{r qgis_table, echo=FALSE}
+qgis_sym <- data.frame(
+  Dataset      = c("NDVI", "EVI",
+                   "LST Day", "LST Night", "LST DTR",
+                   "ERA5 Temperature", "ERA5 Dewpoint", "ERA5 Rel. Humidity",
+                   "NDWI (Dry Season)", "TC Wetness (Dry Season)",
+                   "NTL Annual"),
+  Band         = c("1", "1",
+                   "1", "1", "1",
+                   "Band 1", "Band 2", "Band 3",
+                   "1", "1", "1"),
+  Unit         = c("dimensionless", "dimensionless",
+                   "\u00b0C", "\u00b0C", "\u00b0C",
+                   "\u00b0C", "\u00b0C", "%",
+                   "dimensionless", "dimensionless", "nW/cm\u00b2/sr"),
+  Color_Ramp   = c("RdYlGn", "RdYlGn",
+                   "RdYlBu (reversed)", "Blues", "YlOrRd",
+                   "RdBu (reversed)", "PuBu", "PuBu",
+                   "RdBu", "BrBG", "Black \u2192 Yellow \u2192 White"),
+  Display_Min  = c("-0.10", "-0.10",
+                   "20", "17", "2",
+                   "22", "16", "60",
+                   "-0.40", "-0.05", "0"),
+  Display_Max  = c("0.90", "0.90",
+                   "45", "28", "14",
+                   "34", "28", "100",
+                   "0.60", "0.20", "p98 \u2248 50\u2013100"),
+  Transform    = c("None", "None",
+                   "None", "None", "None",
+                   "None", "None", "None",
+                   "None", "None", "log(x+1) strongly recommended"),
+  Notes        = c(
+    "< 0.1 = water/bare; 0.2\u20130.5 = sparse; > 0.6 = dense tropical. Saturates > 0.7 \u2014 use EVI for forest vs. oil palm discrimination.",
+    "Preferred for dense tropical canopy. ~0.2\u20130.4 = oil palm; > 0.5 = intact forest. Less saturation than NDVI.",
+    "MODIS MOD11A2 daytime surface temperature, \u00b0C (converted in GEE). Cloud gaps: ~45% valid pixels/month. Forest \u2248 26\u201332 \u00b0C; bare/urban 38\u201350 \u00b0C (dry season). Invert RdYlBu so red = hot.",
+    "MODIS MOD11A2 nighttime surface temperature, \u00b0C. Less cloud-affected (~34% valid in sample). More spatially uniform than Day; correlates with elevation and canopy cover.",
+    "Diurnal Temperature Range = LST Day \u2212 LST Night (\u00b0C). Higher DTR = greater thermal amplitude over deforested/bare land. Relevant to malaria extrinsic incubation period.",
+    "2-m monthly mean air temperature. Kaltim range \u2248 24\u201332 \u00b0C. Blue = cooler highland; Red = warmer coastal/lowland.",
+    "Always \u2264 air temperature. High values \u2192 near-saturated moisture. Proxy for dew/fog risk and atmospheric humidity.",
+    "Kaltim typically > 80%. Values < 70% signal unusually dry months. Complement to CHIRPS.",
+    "McFeeters (Landsat 8: (Green\u2212NIR)/(Green+NIR)). > 0 = open water / wet veg; < \u22120.2 = dry bare. Dry-season composite detects persistent surface water.",
+    "Tasseled Cap Wetness. < 0 = urban/bare; 0.05\u20130.15 = moderate veg; > 0.15 = dense wet forest. More structurally informative than NDWI for canopy moisture.",
+    "VIIRS DNB radiance. Highly right-skewed \u2014 rural \u2248 0\u20132; Balikpapan/Samarinda cores can exceed 500. Apply log(x+1) in Raster Calculator before styling. Use YlOrRd on the log layer."
+  ),
+  check.names = FALSE
+)
+
+names(qgis_sym) <- c("Dataset", "Band", "Unit", "Color Ramp",
+                       "Display Min", "Display Max", "Transform", "Notes")
+
+knitr::kable(qgis_sym, align = "l",
+             caption = paste(
+               "QGIS Symbology Reference — Spectral & Environmental Covariates",
+               "(Kaltim 2015–2025). All layers are EPSG:4326."
+             ))
+```
+
+> **NTL workflow in QGIS:** Raster → Raster Calculator → `log10("NTL_Annual_2023@1" + 1)` → save as `NTL_2023_log.tif` → apply **YlOrRd** ramp with min=0, max=2.
+
+---
+
+## Monthly NDVI
+
+- Source: GEE export (4 tiles × 132 months = **528 `.tif`**)
+- Naming: `kaltim_NDVI_{YYYY}_{MM}_{TILE}.tif`
+- Band `NDVI` — MODIS MCD43A4, dimensionless (−1 to 1)
+- Statistic: **area-weighted mean** per district per month
+
+### 1. Inventory tiles
+
+```{r ndvi_inventory}
+ndvi_cat <- build_catalog_kaltim(
+  NDVI_DIR,
+  "kaltim_NDVI_\\d{4}_\\d{2}_(NW|NE|SW|SE)\\.tif$"
+)
+message("NDVI tiles found: ", nrow(ndvi_cat), " (expected 528)")
+check_tiles(ndvi_cat, "year_month")
+```
+
+### 2. Align CRS
+
+```{r ndvi_crs}
+sample_r_ndvi <- rast(ndvi_cat$path[1])
+ref_crs_ndvi  <- crs(sample_r_ndvi, proj = TRUE)
+
+dist_ndvi    <- st_transform(districts,    ref_crs_ndvi)
+subdist_ndvi <- st_transform(subdistricts, ref_crs_ndvi)
+
+message("NDVI CRS : ", ref_crs_ndvi)
+```
+
+### 3. Extract per month
+
+```{r ndvi_extract}
+message("Extracting NDVI (monthly)...")
+ndvi_res <- extract_monthly_sb(
+  cat_df      = ndvi_cat,
+  var_col     = "ndvi",
+  dist_sf     = dist_ndvi,
+  subdist_sf  = subdist_ndvi,
+  boundary    = kaltim_boundary,
+  dist_col    = DIST_NAME_COL,
+  subdist_col = SUBDIST_NAME_COL
+)
+message("✓ NDVI extraction complete.")
+```
+
+### 4. Assemble & save
+
+```{r ndvi_save}
+ndvi_dist_df <- ndvi_res$district |>
+  arrange(year, month, !!sym(DIST_NAME_COL)) |>
+  mutate(ndvi = round(ndvi, 4))
+
+ndvi_subdist_df <- ndvi_res$subdistrict |>
+  arrange(year, month, !!sym(SUBDIST_NAME_COL)) |>
+  mutate(ndvi = round(ndvi, 4))
+
+dir.create(OUT_CSV, recursive = TRUE, showWarnings = FALSE)
+write_csv(ndvi_dist_df,    file.path(OUT_CSV, "ndvi_district_monthly.csv"))
+write_csv(ndvi_subdist_df, file.path(OUT_CSV, "ndvi_subdistrict_monthly.csv"))
+
+message("ndvi_district_monthly.csv    : ", nrow(ndvi_dist_df),    " rows")
+message("ndvi_subdistrict_monthly.csv : ", nrow(ndvi_subdist_df), " rows")
+# Expected: 132 × n_districts  and  132 × n_subdistricts
+```
+
+### 5. Quick map
+
+```{r ndvi_map}
+ndvi_map_df <- ndvi_dist_df |>
+  group_by(!!sym(DIST_NAME_COL)) |>
+  summarise(mean_ndvi = mean(ndvi, na.rm = TRUE), .groups = "drop")
+
+districts |>
+  st_transform(4326) |>
+  left_join(ndvi_map_df, by = DIST_NAME_COL) |>
+  tm_shape() +
+  tm_fill("mean_ndvi",
+          palette = "RdYlGn", title = "Mean NDVI",
+          style   = "quantile", n = 5) +
+  tm_borders(col = "white", lwd = 0.4) +
+  tm_layout(main.title   = "MODIS NDVI — District Mean 2015–2025",
+            legend.outside = TRUE)
+```
+
+### 6. Province heatmap
+
+```{r ndvi_heatmap}
+ndvi_prov <- province_mean_monthly(ndvi_dist_df, "ndvi")
+
+p_lo <- quantile(ndvi_prov$ndvi, 0.02, na.rm = TRUE)
+p_hi <- quantile(ndvi_prov$ndvi, 0.98, na.rm = TRUE)
+
+ggplot(ndvi_prov, aes(x = factor(year), y = month_fct, fill = ndvi)) +
+  geom_tile(color = "white", linewidth = 0.5) +
+  scale_fill_distiller(
+    palette = "RdYlGn", direction = 1,
+    limits  = c(p_lo, p_hi), oob = scales::squish,
+    name    = "NDVI",
+    guide   = guide_colorbar(barheight = 8, barwidth = 0.8)
+  ) +
+  scale_y_discrete(limits = rev) +
+  labs(title    = "MODIS NDVI — East Kalimantan Province Mean",
+       subtitle = "Monthly composite 2015–2025",
+       x = NULL, y = NULL) +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid = element_blank(),
+        plot.title = element_text(face = "bold", size = 13),
+        plot.subtitle = element_text(color = "grey45", size = 10))
+```
+
+### 7. Monthly anomaly
+
+```{r ndvi_anomaly}
+ndvi_anom <- compute_anomaly(ndvi_prov, "ndvi")
+anom_lim  <- quantile(abs(ndvi_anom$anomaly), 0.98, na.rm = TRUE)
+
+ggplot(ndvi_anom, aes(x = factor(year), y = month_fct, fill = anomaly)) +
+  geom_tile(color = "white", linewidth = 0.5) +
+  scale_fill_distiller(
+    palette = "BrBG", direction = 1,
+    limits  = c(-anom_lim, anom_lim), oob = scales::squish,
+    name    = "ΔNDVI",
+    guide   = guide_colorbar(barheight = 8, barwidth = 0.8)
+  ) +
+  scale_y_discrete(limits = rev) +
+  labs(title    = "NDVI Monthly Anomaly — East Kalimantan",
+       subtitle = "Departure from 2015–2025 monthly climatological mean",
+       x = NULL, y = NULL) +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid = element_blank(),
+        plot.title = element_text(face = "bold", size = 13))
+```
+
+### 8. Facet by district
+
+```{r ndvi_facet}
+ndvi_dist_df |>
+  mutate(month_fct = factor(month, levels = 1:12, labels = month.abb)) |>
+  ggplot(aes(x = factor(year), y = month_fct, fill = ndvi)) +
+  geom_tile(color = "white", linewidth = 0.3) +
+  scale_fill_distiller(palette = "RdYlGn", direction = 1, name = "NDVI") +
+  scale_y_discrete(limits = rev) +
+  facet_wrap(~ .data[[DIST_NAME_COL]], ncol = 4) +
+  labs(title = "NDVI Monthly per District — 2015–2025", x = NULL, y = NULL) +
+  theme_minimal(base_size = 9) +
+  theme(panel.grid  = element_blank(),
+        axis.text.x = element_text(angle = 45, hjust = 1, size = 7),
+        strip.text  = element_text(face = "bold", size = 8),
+        legend.position = "bottom")
+```
+
+---
+
+## Monthly EVI
+
+- Source: GEE export (4 tiles × 132 months = **528 `.tif`**)
+- Naming: `kaltim_EVI_{YYYY}_{MM}_{TILE}.tif`
+- Band `EVI` — MODIS MCD43A4 Enhanced Vegetation Index, dimensionless (−1 to 1)
+- **Preferred over NDVI** in dense tropical Kalimantan canopy (avoids reflectance saturation > 0.7)
+- Statistic: **area-weighted mean** per district per month
+
+### 1. Inventory tiles
+
+```{r evi_inventory}
+evi_cat <- build_catalog_kaltim(
+  EVI_DIR,
+  "kaltim_EVI_\\d{4}_\\d{2}_(NW|NE|SW|SE)\\.tif$"
+)
+message("EVI tiles found: ", nrow(evi_cat), " (expected 528)")
+check_tiles(evi_cat, "year_month")
+```
+
+### 2. Align CRS
+
+```{r evi_crs}
+sample_r_evi <- rast(evi_cat$path[1])
+ref_crs_evi  <- crs(sample_r_evi, proj = TRUE)
+
+dist_evi    <- st_transform(districts,    ref_crs_evi)
+subdist_evi <- st_transform(subdistricts, ref_crs_evi)
+```
+
+### 3. Extract per month
+
+```{r evi_extract}
+message("Extracting EVI (monthly)...")
+evi_res <- extract_monthly_sb(
+  cat_df      = evi_cat,
+  var_col     = "evi",
+  dist_sf     = dist_evi,
+  subdist_sf  = subdist_evi,
+  boundary    = kaltim_boundary,
+  dist_col    = DIST_NAME_COL,
+  subdist_col = SUBDIST_NAME_COL
+)
+message("✓ EVI extraction complete.")
+```
+
+### 4. Assemble & save
+
+```{r evi_save}
+evi_dist_df <- evi_res$district |>
+  arrange(year, month, !!sym(DIST_NAME_COL)) |>
+  mutate(evi = round(evi, 4))
+
+evi_subdist_df <- evi_res$subdistrict |>
+  arrange(year, month, !!sym(SUBDIST_NAME_COL)) |>
+  mutate(evi = round(evi, 4))
+
+write_csv(evi_dist_df,    file.path(OUT_CSV, "evi_district_monthly.csv"))
+write_csv(evi_subdist_df, file.path(OUT_CSV, "evi_subdistrict_monthly.csv"))
+
+message("evi_district_monthly.csv    : ", nrow(evi_dist_df),    " rows")
+message("evi_subdistrict_monthly.csv : ", nrow(evi_subdist_df), " rows")
+```
+
+### 5. NDVI vs. EVI saturation comparison
+
+```{r ndvi_evi_compare}
+# Overlay province means to diagnose NDVI saturation in dense canopy.
+# If NDVI plateaus while EVI continues varying, saturation is occurring.
+ndvi_ts <- ndvi_dist_df |>
+  group_by(year, month) |>
+  summarise(value = mean(ndvi, na.rm = TRUE), .groups = "drop") |>
+  mutate(index = "NDVI",
+         date  = as.Date(paste(year, month, "01", sep = "-")))
+
+evi_ts <- evi_dist_df |>
+  group_by(year, month) |>
+  summarise(value = mean(evi, na.rm = TRUE), .groups = "drop") |>
+  mutate(index = "EVI",
+         date  = as.Date(paste(year, month, "01", sep = "-")))
+
+ggplot(bind_rows(ndvi_ts, evi_ts),
+       aes(x = date, y = value, color = index)) +
+  geom_line(alpha = 0.8, linewidth = 0.6) +
+  scale_color_manual(values = c("NDVI" = "#2ca25f", "EVI" = "#de2d26")) +
+  labs(title    = "NDVI vs. EVI — Province Mean, East Kalimantan 2015–2025",
+       subtitle = "EVI is preferred where NDVI > 0.7 (dense canopy saturation)",
+       x = NULL, y = "Index value", color = NULL) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "top",
+        plot.title = element_text(face = "bold"))
+```
+
+### 6. Province heatmap
+
+```{r evi_heatmap}
+evi_prov <- province_mean_monthly(evi_dist_df, "evi")
+
+p_lo_evi <- quantile(evi_prov$evi, 0.02, na.rm = TRUE)
+p_hi_evi <- quantile(evi_prov$evi, 0.98, na.rm = TRUE)
+
+ggplot(evi_prov, aes(x = factor(year), y = month_fct, fill = evi)) +
+  geom_tile(color = "white", linewidth = 0.5) +
+  scale_fill_distiller(
+    palette = "RdYlGn", direction = 1,
+    limits  = c(p_lo_evi, p_hi_evi), oob = scales::squish,
+    name    = "EVI",
+    guide   = guide_colorbar(barheight = 8, barwidth = 0.8)
+  ) +
+  scale_y_discrete(limits = rev) +
+  labs(title    = "EVI — East Kalimantan Province Mean",
+       subtitle = "Monthly composite 2015–2025",
+       x = NULL, y = NULL) +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid = element_blank(),
+        plot.title = element_text(face = "bold"))
+```
+
+### 7. Monthly anomaly
+
+```{r evi_anomaly}
+evi_anom <- compute_anomaly(evi_prov, "evi")
+anom_lim_evi <- quantile(abs(evi_anom$anomaly), 0.98, na.rm = TRUE)
+
+ggplot(evi_anom, aes(x = factor(year), y = month_fct, fill = anomaly)) +
+  geom_tile(color = "white", linewidth = 0.5) +
+  scale_fill_distiller(
+    palette = "BrBG", direction = 1,
+    limits  = c(-anom_lim_evi, anom_lim_evi), oob = scales::squish,
+    name    = "ΔEVI",
+    guide   = guide_colorbar(barheight = 8, barwidth = 0.8)
+  ) +
+  scale_y_discrete(limits = rev) +
+  labs(title    = "EVI Monthly Anomaly — East Kalimantan",
+       subtitle = "Departure from 2015–2025 monthly climatological mean",
+       x = NULL, y = NULL) +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid = element_blank(),
+        plot.title = element_text(face = "bold"))
+```
+
+---
+
+## Monthly LST — Land Surface Temperature (Day & Night)
+
+- Source: MODIS MOD11A2 (8-day composite → monthly mean in GEE); 4 tiles × 132 months = **528 `.tif` per variable**
+- Naming: `kaltim_LST_Day_{YYYY}_{MM}_{TILE}.tif` / `kaltim_LST_Night_{YYYY}_{MM}_{TILE}.tif`
+- Band names in file: `LST_Day_1km` / `LST_Night_1km` — values already **converted to °C** in GEE
+- Resolution: ~1 km (same as NDVI/EVI)
+- Statistic: **coverage-weighted mean** per district per month via `exactextractr`
+- ⚠ **Cloud gaps are significant**: Day ≈ 45 %, Night ≈ 34 % valid pixels (observed in NE tile, Jan 2015).
+  `exactextractr` skips NA pixels automatically; however, districts with very sparse coverage
+  in a given month should be interpreted with caution.
+
+### 1. Inventory tiles
+
+```{r lst_inventory}
+lst_day_cat <- build_catalog_kaltim(
+  LST_DIR,
+  "kaltim_LST_Day_\\d{4}_\\d{2}_(NW|NE|SW|SE)\\.tif$"
+)
+lst_night_cat <- build_catalog_kaltim(
+  LST_DIR,
+  "kaltim_LST_Night_\\d{4}_\\d{2}_(NW|NE|SW|SE)\\.tif$"
+)
+
+message("LST Day tiles   : ", nrow(lst_day_cat),   " (expected 528)")
+message("LST Night tiles : ", nrow(lst_night_cat), " (expected 528)")
+check_tiles(lst_day_cat,   "year_month")
+check_tiles(lst_night_cat, "year_month")
+```
+
+### 2. Align CRS
+
+```{r lst_crs}
+sample_r_lst <- rast(lst_day_cat$path[1])
+ref_crs_lst  <- crs(sample_r_lst, proj = TRUE)
+
+message("LST CRS       : ", ref_crs_lst)
+message("LST Day band  : ", names(sample_r_lst))  # Expected: LST_Day_1km
+
+dist_lst    <- st_transform(districts,    ref_crs_lst)
+subdist_lst <- st_transform(subdistricts, ref_crs_lst)
+```
+
+### 3. Extract Day stats
+
+```{r lst_day_extract}
+message("Extracting LST Day (monthly)...")
+lst_day_res <- extract_monthly_sb(
+  cat_df      = lst_day_cat,
+  var_col     = "lst_day_c",
+  dist_sf     = dist_lst,
+  subdist_sf  = subdist_lst,
+  boundary    = kaltim_boundary,
+  dist_col    = DIST_NAME_COL,
+  subdist_col = SUBDIST_NAME_COL
+)
+message("✓ LST Day extraction complete.")
+```
+
+### 4. Extract Night stats
+
+```{r lst_night_extract}
+message("Extracting LST Night (monthly)...")
+lst_night_res <- extract_monthly_sb(
+  cat_df      = lst_night_cat,
+  var_col     = "lst_night_c",
+  dist_sf     = dist_lst,
+  subdist_sf  = subdist_lst,
+  boundary    = kaltim_boundary,
+  dist_col    = DIST_NAME_COL,
+  subdist_col = SUBDIST_NAME_COL
+)
+message("✓ LST Night extraction complete.")
+```
+
+### 5. Assemble, compute DTR, save CSVs
+
+```{r lst_save}
+# ── District: join Day + Night, add Diurnal Temperature Range ─────────────────
+# DTR = LST Day − LST Night; affects malaria extrinsic incubation period (EIP)
+lst_dist_df <- lst_day_res$district |>
+  arrange(year, month, !!sym(DIST_NAME_COL)) |>
+  mutate(lst_day_c = round(lst_day_c, 3)) |>
+  left_join(
+    lst_night_res$district |>
+      select(year, month, !!sym(DIST_NAME_COL), lst_night_c) |>
+      mutate(lst_night_c = round(lst_night_c, 3)),
+    by = c("year", "month", DIST_NAME_COL)
+  ) |>
+  mutate(lst_dtr_c = round(lst_day_c - lst_night_c, 3))
+
+# ── Subdistrict ───────────────────────────────────────────────────────────────
+lst_subdist_df <- lst_day_res$subdistrict |>
+  arrange(year, month, !!sym(SUBDIST_NAME_COL)) |>
+  mutate(lst_day_c = round(lst_day_c, 3)) |>
+  left_join(
+    lst_night_res$subdistrict |>
+      select(year, month, !!sym(SUBDIST_NAME_COL), lst_night_c) |>
+      mutate(lst_night_c = round(lst_night_c, 3)),
+    by = c("year", "month", SUBDIST_NAME_COL)
+  ) |>
+  mutate(lst_dtr_c = round(lst_day_c - lst_night_c, 3))
+
+write_csv(lst_dist_df,    file.path(OUT_CSV, "lst_district_monthly.csv"))
+write_csv(lst_subdist_df, file.path(OUT_CSV, "lst_subdistrict_monthly.csv"))
+
+message("lst_district_monthly.csv    : ", nrow(lst_dist_df),    " rows")
+message("lst_subdistrict_monthly.csv : ", nrow(lst_subdist_df), " rows")
+message("  Columns: ", paste(names(lst_dist_df), collapse = ", "))
+# Expected output columns per row: lst_day_c | lst_night_c | lst_dtr_c
+```
+
+### 6. Quick map (Day mean)
+
+```{r lst_map}
+lst_map_df <- lst_dist_df |>
+  group_by(!!sym(DIST_NAME_COL)) |>
+  summarise(mean_lst_day = mean(lst_day_c, na.rm = TRUE), .groups = "drop")
+
+districts |>
+  st_transform(4326) |>
+  left_join(lst_map_df, by = DIST_NAME_COL) |>
+  tm_shape() +
+  tm_fill("mean_lst_day",
+          palette = "-RdYlBu", title = "Mean LST Day (°C)",
+          style   = "quantile", n = 5) +
+  tm_borders(col = "white", lwd = 0.4) +
+  tm_layout(main.title   = "MODIS LST Day — District Mean 2015–2025",
+            legend.outside = TRUE)
+```
+
+### 7. Heatmaps (Day and Night)
+
+```{r lst_heatmap}
+lst_day_prov   <- province_mean_monthly(lst_dist_df, "lst_day_c")
+lst_night_prov <- province_mean_monthly(lst_dist_df, "lst_night_c")
+
+p_lst_day <- ggplot(lst_day_prov,
+                    aes(x = factor(year), y = month_fct, fill = lst_day_c)) +
+  geom_tile(color = "white", linewidth = 0.5) +
+  scale_fill_distiller(
+    palette = "RdYlBu", direction = -1,
+    name    = "°C",
+    guide   = guide_colorbar(barheight = 8, barwidth = 0.8)
+  ) +
+  scale_y_discrete(limits = rev) +
+  labs(title = "LST Day — Province Mean (°C)", x = NULL, y = NULL) +
+  theme_minimal(base_size = 11) +
+  theme(panel.grid = element_blank(),
+        plot.title = element_text(face = "bold"))
+
+p_lst_night <- ggplot(lst_night_prov,
+                      aes(x = factor(year), y = month_fct, fill = lst_night_c)) +
+  geom_tile(color = "white", linewidth = 0.5) +
+  scale_fill_distiller(
+    palette = "Blues", direction = 1,
+    name    = "°C",
+    guide   = guide_colorbar(barheight = 8, barwidth = 0.8)
+  ) +
+  scale_y_discrete(limits = rev) +
+  labs(title = "LST Night — Province Mean (°C)", x = NULL, y = NULL) +
+  theme_minimal(base_size = 11) +
+  theme(panel.grid = element_blank(),
+        plot.title = element_text(face = "bold"))
+
+print(p_lst_day)
+print(p_lst_night)
+```
+
+### 8. Diurnal Temperature Range (DTR)
+
+```{r lst_dtr}
+# DTR = LST Day − LST Night; higher values occur over bare/deforested land
+# and during the dry season (Jun–Sep). DTR influences the extrinsic incubation
+# period of malaria parasites in the Anopheles vector.
+dtr_prov <- province_mean_monthly(lst_dist_df, "lst_dtr_c")
+
+ggplot(dtr_prov, aes(x = factor(year), y = month_fct, fill = lst_dtr_c)) +
+  geom_tile(color = "white", linewidth = 0.5) +
+  scale_fill_distiller(
+    palette = "YlOrRd", direction = 1,
+    name    = "DTR (°C)",
+    guide   = guide_colorbar(barheight = 8, barwidth = 0.8)
+  ) +
+  scale_y_discrete(limits = rev) +
+  labs(title    = "LST Diurnal Temperature Range (Day − Night) — East Kalimantan",
+       subtitle = "Higher DTR = more deforested / bare land surface; dry-season (Jun–Sep) peak expected",
+       x = NULL, y = NULL) +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid    = element_blank(),
+        plot.title    = element_text(face = "bold", size = 13),
+        plot.subtitle = element_text(color = "grey45", size = 10))
+```
+
+### 9. Monthly anomaly (Day)
+
+```{r lst_anomaly}
+lst_anom  <- compute_anomaly(lst_day_prov, "lst_day_c")
+anom_lim_lst <- quantile(abs(lst_anom$anomaly), 0.98, na.rm = TRUE)
+
+ggplot(lst_anom, aes(x = factor(year), y = month_fct, fill = anomaly)) +
+  geom_tile(color = "white", linewidth = 0.5) +
+  scale_fill_distiller(
+    palette = "RdBu", direction = -1,
+    limits  = c(-anom_lim_lst, anom_lim_lst), oob = scales::squish,
+    name    = "\u0394LST Day\n(\u00b0C)",
+    guide   = guide_colorbar(barheight = 8, barwidth = 0.8)
+  ) +
+  scale_y_discrete(limits = rev) +
+  labs(title    = "LST Day Monthly Anomaly — East Kalimantan",
+       subtitle = "Departure from 2015\u20132025 monthly climatological mean",
+       x = NULL, y = NULL) +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid    = element_blank(),
+        plot.title    = element_text(face = "bold", size = 13),
+        plot.subtitle = element_text(color = "grey45", size = 10))
+```
+
+---
+
+## Monthly ERA5 Atmospheric Variables
+
+- Source: GEE export (4 tiles × 132 months = **528 `.tif`**)
+- Naming: `ERA5_AtmVars_{TILE}_{YYYY}_{MM}.tif` (**tile precedes year/month**)
+- 3 bands per file:
+  - **Band 1** `temperature_celsius`  — 2-m air temperature (°C)
+  - **Band 2** `dewpoint_celsius`     — 2-m dewpoint temperature (°C)
+  - **Band 3** `relative_humidity`    — relative humidity (%)
+- Resolution: ~0.1° (~11 km), ERA5-Land reanalysis
+
+### 1. Inventory tiles
+
+```{r era5_inventory}
+era5_cat <- build_catalog_era5(ERA5_DIR)
+message("ERA5 tiles found: ", nrow(era5_cat), " (expected 528)")
+check_tiles(era5_cat, "year_month")
+```
+
+### 2. Align CRS & verify bands
+
+```{r era5_crs}
+sample_r_era5 <- rast(era5_cat$path[1])
+ref_crs_era5  <- crs(sample_r_era5, proj = TRUE)
+
+message("ERA5 CRS   : ", ref_crs_era5)
+message("ERA5 bands : ", paste(names(sample_r_era5), collapse = " | "))
+# Expected: temperature_celsius | dewpoint_celsius | relative_humidity
+# If band names differ, update ERA5_BANDS in Config.
+
+dist_era5    <- st_transform(districts,    ref_crs_era5)
+subdist_era5 <- st_transform(subdistricts, ref_crs_era5)
+```
+
+### 3. Extract per month (all 3 bands)
+
+```{r era5_extract}
+message("Extracting ERA5 (temperature, dewpoint, RH)...")
+era5_res <- extract_monthly_era5(
+  cat_df      = era5_cat,
+  dist_sf     = dist_era5,
+  subdist_sf  = subdist_era5,
+  boundary    = kaltim_boundary,
+  dist_col    = DIST_NAME_COL,
+  subdist_col = SUBDIST_NAME_COL
+)
+message("✓ ERA5 extraction complete.")
+```
+
+### 4. Assemble & save
+
+```{r era5_save}
+era5_dist_df <- era5_res$district |>
+  arrange(year, month, !!sym(DIST_NAME_COL)) |>
+  mutate(across(all_of(ERA5_BANDS), ~ round(.x, 3)))
+
+era5_subdist_df <- era5_res$subdistrict |>
+  arrange(year, month, !!sym(SUBDIST_NAME_COL)) |>
+  mutate(across(all_of(ERA5_BANDS), ~ round(.x, 3)))
+
+write_csv(era5_dist_df,    file.path(OUT_CSV, "era5_district_monthly.csv"))
+write_csv(era5_subdist_df, file.path(OUT_CSV, "era5_subdistrict_monthly.csv"))
+
+message("era5_district_monthly.csv    : ", nrow(era5_dist_df),    " rows")
+message("era5_subdistrict_monthly.csv : ", nrow(era5_subdist_df), " rows")
+```
+
+### 5. Range validation
+
+```{r era5_range}
+# Expected: temp 22–34 °C | dewpoint 16–28 °C | RH 60–100 %
+# Out-of-range values indicate the scale factor was not applied in GEE.
+message("ERA5 district-level variable ranges:")
+era5_dist_df |>
+  summarise(across(all_of(ERA5_BANDS),
+                   list(min  = ~ round(min(.x,  na.rm = TRUE), 2),
+                        mean = ~ round(mean(.x, na.rm = TRUE), 2),
+                        max  = ~ round(max(.x,  na.rm = TRUE), 2)))) |>
+  pivot_longer(everything(),
+               names_to  = c("variable", ".value"),
+               names_sep = "_(?=[^_]+$)") |>
+  print()
+```
+
+### 6. Temperature heatmap
+
+```{r era5_temp_heatmap}
+era5_prov <- era5_dist_df |>
+  group_by(year, month) |>
+  summarise(across(all_of(ERA5_BANDS), ~ mean(.x, na.rm = TRUE)),
+            .groups = "drop") |>
+  mutate(month_fct = factor(month, levels = 1:12, labels = month.abb))
+
+ggplot(era5_prov,
+       aes(x = factor(year), y = month_fct, fill = temperature_celsius)) +
+  geom_tile(color = "white", linewidth = 0.5) +
+  scale_fill_distiller(
+    palette = "RdBu", direction = -1,
+    name    = "°C",
+    guide   = guide_colorbar(barheight = 8, barwidth = 0.8)
+  ) +
+  scale_y_discrete(limits = rev) +
+  labs(title    = "ERA5 Monthly Air Temperature — East Kalimantan",
+       subtitle = "Province mean (2-m temperature) 2015–2025",
+       x = NULL, y = NULL) +
+  theme_minimal(base_size = 12) +
+  theme(panel.grid = element_blank(),
+        plot.title = element_text(face = "bold"))
+```
+
+### 7. Temperature vs. RH (wet-bulb proxy)
+
+```{r era5_temp_rh}
+ggplot(era5_prov, aes(x = temperature_celsius, y = relative_humidity,
+                       color = factor(month_fct))) +
+  geom_point(size = 2, alpha = 0.8) +
+  geom_smooth(method = "lm", se = FALSE, color = "grey30", linewidth = 0.6) +
+  scale_color_viridis_d(option = "turbo", name = "Month") +
+  labs(title    = "ERA5 Temperature vs. Relative Humidity — Province Mean",
+       subtitle = "Each point = one year × month combination (2015–2025)",
+       x = "Air Temperature (°C)", y = "Relative Humidity (%)") +
+  theme_minimal(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"))
+```
+
+---
+
+## Annual NDWI — Dry Season
+
+- Source: GEE export (4 tiles × 11 years = **44 `.tif`**)
+- Naming: `NDWI_DryS_{YYYY}_{TILE}.tif`
+- Composite window: **June–September** (dry season)
+- Band `NDWI` — Landsat 8 SR McFeeters index: (Green − NIR) / (Green + NIR), −1 to 1
+- Resolution: **~30 m** ← large files; mosaic + extraction is slow (2–5 min/year)
+- Statistic: **area-weighted mean** per district per year
+
+### 1. Inventory tiles
+
+```{r ndwi_inventory}
+ndwi_cat <- build_catalog_annual(
+  NDWI_DIR,
+  "NDWI_DryS_\\d{4}_(NW|NE|SW|SE)\\.tif$"
+)
+message("NDWI tiles found: ", nrow(ndwi_cat), " (expected 44)")
+check_tiles(ndwi_cat, "year")
+```
+
+### 2. Align CRS
+
+```{r ndwi_crs}
+sample_r_ndwi <- rast(ndwi_cat$path[1])
+ref_crs_ndwi  <- crs(sample_r_ndwi, proj = TRUE)
+
+dist_ndwi    <- st_transform(districts,    ref_crs_ndwi)
+subdist_ndwi <- st_transform(subdistricts, ref_crs_ndwi)
+
+message("NDWI CRS   : ", ref_crs_ndwi)
+message("Tile shape : ", nrow(sample_r_ndwi), " rows × ", ncol(sample_r_ndwi), " cols",
+        "  (30 m → large mosaic; extraction will be slow)")
+```
+
+### 3. Extract per year
+
+```{r ndwi_extract}
+message("Extracting NDWI (annual dry season) — 30 m tiles, expect slow...")
+ndwi_res <- extract_annual_sb(
+  cat_df      = ndwi_cat,
+  var_col     = "ndwi",
+  dist_sf     = dist_ndwi,
+  subdist_sf  = subdist_ndwi,
+  boundary    = kaltim_boundary,
+  dist_col    = DIST_NAME_COL,
+  subdist_col = SUBDIST_NAME_COL
+)
+message("✓ NDWI extraction complete.")
+```
+
+### 4. Assemble & save
+
+```{r ndwi_save}
+ndwi_dist_df <- ndwi_res$district |>
+  arrange(year, !!sym(DIST_NAME_COL)) |>
+  mutate(ndwi = round(ndwi, 4))
+
+ndwi_subdist_df <- ndwi_res$subdistrict |>
+  arrange(year, !!sym(SUBDIST_NAME_COL)) |>
+  mutate(ndwi = round(ndwi, 4))
+
+write_csv(ndwi_dist_df,    file.path(OUT_CSV, "ndwi_district_annual.csv"))
+write_csv(ndwi_subdist_df, file.path(OUT_CSV, "ndwi_subdistrict_annual.csv"))
+
+message("ndwi_district_annual.csv    : ", nrow(ndwi_dist_df),    " rows")
+message("ndwi_subdistrict_annual.csv : ", nrow(ndwi_subdist_df), " rows")
+# Expected: 11 × n_districts  and  11 × n_subdistricts
+```
+
+### 5. Quick map (2023)
+
+```{r ndwi_map}
+ndwi_map_df <- ndwi_dist_df |> filter(year == 2023)
+
+districts |>
+  st_transform(4326) |>
+  left_join(ndwi_map_df, by = DIST_NAME_COL) |>
+  tm_shape() +
+  tm_fill("ndwi",
+          palette = "RdBu", title = "NDWI",
+          style   = "quantile", n = 5) +
+  tm_borders(col = "white", lwd = 0.4) +
+  tm_layout(main.title   = "NDWI — Dry Season 2023 per District",
+            legend.outside = TRUE)
+```
+
+### 6. Annual trend (province mean)
+
+```{r ndwi_trend}
+ndwi_prov <- ndwi_dist_df |>
+  group_by(year) |>
+  summarise(ndwi_mean = mean(ndwi, na.rm = TRUE), .groups = "drop")
+
+ggplot(ndwi_prov, aes(x = year, y = ndwi_mean)) +
+  geom_col(fill = "#2166ac", alpha = 0.8) +
+  geom_smooth(method = "lm", se = TRUE,
+              color = "grey30", linetype = "dashed", linewidth = 0.8) +
+  labs(title    = "NDWI Annual Trend — East Kalimantan (Dry Season)",
+       subtitle = "Province mean, June–September composite",
+       x = "Year", y = "Mean NDWI") +
+  theme_minimal(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"))
+```
+
+---
+
+## Annual TC Wetness — Dry Season
+
+- Source: GEE export (4 tiles × 11 years = **44 `.tif`**)
+- Naming: `TCW_DryS_{YYYY}_{TILE}.tif`
+- Composite window: **June–September** (dry season)
+- Band `TC_Wetness` — Tasseled Cap Wetness from Landsat 8 SR, dimensionless
+- Resolution: **~30 m** ← large files
+- Statistic: **area-weighted mean** per district per year
+- Key range: < 0 = urban/bare; 0.05–0.15 = moderate vegetation; > 0.15 = dense wet forest
+
+### 1. Inventory tiles
+
+```{r tcw_inventory}
+tcw_cat <- build_catalog_annual(
+  TCW_DIR,
+  "TCW_DryS_\\d{4}_(NW|NE|SW|SE)\\.tif$"
+)
+message("TCW tiles found: ", nrow(tcw_cat), " (expected 44)")
+check_tiles(tcw_cat, "year")
+```
+
+### 2. Align CRS
+
+```{r tcw_crs}
+sample_r_tcw <- rast(tcw_cat$path[1])
+ref_crs_tcw  <- crs(sample_r_tcw, proj = TRUE)
+
+dist_tcw    <- st_transform(districts,    ref_crs_tcw)
+subdist_tcw <- st_transform(subdistricts, ref_crs_tcw)
+```
+
+### 3. Extract per year
+
+```{r tcw_extract}
+message("Extracting TC Wetness (annual dry season)...")
+tcw_res <- extract_annual_sb(
+  cat_df      = tcw_cat,
+  var_col     = "tc_wetness",
+  dist_sf     = dist_tcw,
+  subdist_sf  = subdist_tcw,
+  boundary    = kaltim_boundary,
+  dist_col    = DIST_NAME_COL,
+  subdist_col = SUBDIST_NAME_COL
+)
+message("✓ TCW extraction complete.")
+```
+
+### 4. Assemble & save
+
+```{r tcw_save}
+tcw_dist_df <- tcw_res$district |>
+  arrange(year, !!sym(DIST_NAME_COL)) |>
+  mutate(tc_wetness = round(tc_wetness, 4))
+
+tcw_subdist_df <- tcw_res$subdistrict |>
+  arrange(year, !!sym(SUBDIST_NAME_COL)) |>
+  mutate(tc_wetness = round(tc_wetness, 4))
+
+write_csv(tcw_dist_df,    file.path(OUT_CSV, "tcw_district_annual.csv"))
+write_csv(tcw_subdist_df, file.path(OUT_CSV, "tcw_subdistrict_annual.csv"))
+
+message("tcw_district_annual.csv    : ", nrow(tcw_dist_df),    " rows")
+message("tcw_subdistrict_annual.csv : ", nrow(tcw_subdist_df), " rows")
+```
+
+### 5. NDWI × TCW collinearity check
+
+```{r ndwi_tcw_corr}
+# Relevant for forthcoming VIF analysis: high R² → avoid using both in the same model.
+ndwi_tcw_merged <- ndwi_dist_df |>
+  inner_join(tcw_dist_df, by = c("year", DIST_NAME_COL))
+
+r2_ndwi_tcw <- with(ndwi_tcw_merged,
+                     cor(ndwi, tc_wetness, use = "complete.obs")^2)
+message("NDWI–TCW Pearson R²: ", round(r2_ndwi_tcw, 3),
+        " (> 0.8 → high collinearity risk)")
+
+ggplot(ndwi_tcw_merged, aes(x = ndwi, y = tc_wetness, color = factor(year))) +
+  geom_point(alpha = 0.5, size = 1.8) +
+  geom_smooth(method = "lm", se = FALSE,
+              color = "grey20", linewidth = 0.8, aes(group = 1)) +
+  annotate("text", x = -Inf, y = Inf, hjust = -0.15, vjust = 1.5, size = 3.5,
+           label = paste0("R² = ", round(r2_ndwi_tcw, 3))) +
+  labs(title    = "NDWI vs. TC Wetness — District Annual Means (Dry Season)",
+       subtitle = "High correlation expected; check VIF before including both as covariates",
+       x = "NDWI", y = "TC Wetness", color = "Year") +
+  theme_minimal(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"))
+```
+
+### 6. Annual trend
+
+```{r tcw_trend}
+tcw_prov <- tcw_dist_df |>
+  group_by(year) |>
+  summarise(tcw_mean = mean(tc_wetness, na.rm = TRUE), .groups = "drop")
+
+ggplot(tcw_prov, aes(x = year, y = tcw_mean)) +
+  geom_line(color = "#1a9850", linewidth = 1) +
+  geom_point(color = "#1a9850", size = 3) +
+  geom_smooth(method = "lm", se = TRUE,
+              color = "grey40", linetype = "dashed") +
+  labs(title    = "TC Wetness Annual Trend — East Kalimantan (Dry Season)",
+       subtitle = "Province mean 2015–2025",
+       x = "Year", y = "TC Wetness") +
+  theme_minimal(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"))
+```
+
+---
+
+## Annual NTL — Night-Time Lights
+
+- Source: VIIRS DNB Annual Composite via GEE (4 tiles × 11 years = **44 `.tif`**)
+- Naming: `NTL_Annual_{YYYY}_{TILE}.tif`
+- Band `avg_rad` — average radiance (**nW/cm²/sr**)
+- Resolution: ~500 m (~0.00416°)
+- Statistic: **area-weighted mean** per district per year
+- ⚠ **Highly right-skewed**: rural areas ≈ 0–2; urban cores can exceed 500.
+  Always use `log1p()` transform for visualization and model covariates.
+
+### 1. Inventory tiles
+
+```{r ntl_inventory}
+ntl_cat <- build_catalog_annual(
+  NTL_DIR,
+  "NTL_Annual_\\d{4}_(NW|NE|SW|SE)\\.tif$"
+)
+message("NTL tiles found: ", nrow(ntl_cat), " (expected 44)")
+check_tiles(ntl_cat, "year")
+```
+
+### 2. Align CRS
+
+```{r ntl_crs}
+sample_r_ntl <- rast(ntl_cat$path[1])
+ref_crs_ntl  <- crs(sample_r_ntl, proj = TRUE)
+
+dist_ntl    <- st_transform(districts,    ref_crs_ntl)
+subdist_ntl <- st_transform(subdistricts, ref_crs_ntl)
+```
+
+### 3. Extract per year
+
+```{r ntl_extract}
+message("Extracting NTL (annual)...")
+ntl_res <- extract_annual_sb(
+  cat_df      = ntl_cat,
+  var_col     = "ntl_rad",
+  dist_sf     = dist_ntl,
+  subdist_sf  = subdist_ntl,
+  boundary    = kaltim_boundary,
+  dist_col    = DIST_NAME_COL,
+  subdist_col = SUBDIST_NAME_COL
+)
+message("✓ NTL extraction complete.")
+```
+
+### 4. Assemble, log-transform & save
+
+```{r ntl_save}
+ntl_dist_df <- ntl_res$district |>
+  arrange(year, !!sym(DIST_NAME_COL)) |>
+  mutate(
+    ntl_rad   = round(ntl_rad,      4),      # raw nW/cm²/sr
+    ntl_log1p = round(log1p(ntl_rad), 4)     # log(x+1) for modelling & visualization
+  )
+
+ntl_subdist_df <- ntl_res$subdistrict |>
+  arrange(year, !!sym(SUBDIST_NAME_COL)) |>
+  mutate(
+    ntl_rad   = round(ntl_rad,      4),
+    ntl_log1p = round(log1p(ntl_rad), 4)
+  )
+
+write_csv(ntl_dist_df,    file.path(OUT_CSV, "ntl_district_annual.csv"))
+write_csv(ntl_subdist_df, file.path(OUT_CSV, "ntl_subdistrict_annual.csv"))
+
+message("ntl_district_annual.csv    : ", nrow(ntl_dist_df),    " rows")
+message("ntl_subdistrict_annual.csv : ", nrow(ntl_subdist_df), " rows")
+```
+
+### 5. Distribution check — raw vs. log transform
+
+```{r ntl_distribution}
+ntl_2023 <- ntl_dist_df |> filter(year == 2023)
+
+# Raw — typically extreme right tail; reveals why log transform is needed
+ggplot(ntl_2023, aes(x = ntl_rad)) +
+  geom_histogram(bins = 30, fill = "#fdae61", color = "white") +
+  labs(title    = "NTL 2023: Raw avg_rad",
+       subtitle = "Extreme right skew — most districts near 0",
+       x = "avg_rad (nW/cm²/sr)", y = "Districts") +
+  theme_minimal(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"))
+
+# log(x+1) — near-symmetric and model-ready
+ggplot(ntl_2023, aes(x = ntl_log1p)) +
+  geom_histogram(bins = 30, fill = "#4393c3", color = "white") +
+  labs(title    = "NTL 2023: log(avg_rad + 1)",
+       subtitle = "Transformed — suitable for use as a model covariate",
+       x = "log(nW/cm²/sr + 1)", y = "Districts") +
+  theme_minimal(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"))
+```
+
+### 6. Annual growth trend
+
+```{r ntl_trend}
+ntl_prov <- ntl_dist_df |>
+  group_by(year) |>
+  summarise(ntl_log_mean = mean(ntl_log1p, na.rm = TRUE), .groups = "drop")
+
+ggplot(ntl_prov, aes(x = year, y = ntl_log_mean)) +
+  geom_line(color = "#d6604d", linewidth = 1) +
+  geom_point(color = "#d6604d", size = 3) +
+  geom_smooth(method = "lm", se = TRUE,
+              color = "grey40", linetype = "dashed") +
+  labs(title    = "NTL Annual Trend — East Kalimantan (Province Mean)",
+       subtitle = "log(avg_rad + 1); higher = more artificial light / urban development",
+       x = "Year", y = "log(NTL + 1)") +
+  theme_minimal(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"))
+```
+
+### 7. IKN district comparison
+
+```{r ntl_ikn}
+ntl_dist_df |>
+  mutate(group = ifelse(.data[[DIST_NAME_COL]] %in% IKN_DISTRICTS,
+                        "IKN Core Districts", "Other Districts")) |>
+  group_by(year, group) |>
+  summarise(ntl_log_mean = mean(ntl_log1p, na.rm = TRUE), .groups = "drop") |>
+  ggplot(aes(x = year, y = ntl_log_mean, color = group)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2.5) +
+  scale_color_manual(values = c("IKN Core Districts" = "#d6604d",
+                                "Other Districts"    = "#4393c3")) +
+  labs(title    = "NTL Growth: IKN Core vs. Other Kaltim Districts",
+       subtitle = "log(avg_rad + 1) — annual 2015–2025",
+       x = "Year", y = "log(NTL + 1)", color = NULL) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "top",
+        plot.title = element_text(face = "bold"))
+```
+
+---
+
+## Snapshot Export — August 2023
+
+District-level mean statistics rasterized at 0.01° (`REF_RES_DEG`) (~1.1 km) for cross-covariate comparison. Convention mirrors `02_extract_climate.qmd`.
+
+> **For pixel-level QGIS display of NDWI/TCW** (30 m), load the raw GEE-exported tiles directly — they are already EPSG:4326 and ready to use. The district-rasterized snapshot is for statistical comparison only.
+
+```{r snapshot_dirs}
+dir.create(OUT_TIF, recursive = TRUE, showWarnings = FALSE)
+message("── Snapshot output: August ", SNAPSHOT_YEAR, " (month ", SNAPSHOT_MONTH, ")")
+```
+
+### Monthly variables (NDVI, EVI, ERA5)
+
+```{r snapshot_monthly}
+# Helper: pull one month from a district-level monthly data frame
+month_snap <- function(df, var_col,
+                        year_sel  = SNAPSHOT_YEAR,
+                        month_sel = SNAPSHOT_MONTH,
+                        name_col  = DIST_NAME_COL) {
+  df |>
+    filter(year == year_sel, month == month_sel) |>
+    select(all_of(c(name_col, var_col)))
+}
+
+ym_label <- paste0(SNAPSHOT_YEAR, "_", sprintf("%02d", SNAPSHOT_MONTH))
+
+# ── NDVI ──────────────────────────────────────────────────────────────────────
+save_as_tif(
+  value_df     = month_snap(ndvi_dist_df, "ndvi"),
+  value_col    = "ndvi",
+  districts_sf = districts,
+  ref_raster   = ref_r,
+  out_path     = file.path(OUT_TIF, paste0("snapshot_NDVI_", ym_label, ".tif"))
+)
+
+# ── EVI ───────────────────────────────────────────────────────────────────────
+save_as_tif(
+  value_df     = month_snap(evi_dist_df, "evi"),
+  value_col    = "evi",
+  districts_sf = districts,
+  ref_raster   = ref_r,
+  out_path     = file.path(OUT_TIF, paste0("snapshot_EVI_", ym_label, ".tif"))
+)
+
+# ── LST Day ────────────────────────────────────────────────────────────────────
+save_as_tif(
+  value_df     = month_snap(lst_dist_df, "lst_day_c"),
+  value_col    = "lst_day_c",
+  districts_sf = districts,
+  ref_raster   = ref_r,
+  out_path     = file.path(OUT_TIF, paste0("snapshot_LST_Day_", ym_label, ".tif"))
+)
+
+# ── LST Night ─────────────────────────────────────────────────────────────────
+save_as_tif(
+  value_df     = month_snap(lst_dist_df, "lst_night_c"),
+  value_col    = "lst_night_c",
+  districts_sf = districts,
+  ref_raster   = ref_r,
+  out_path     = file.path(OUT_TIF, paste0("snapshot_LST_Night_", ym_label, ".tif"))
+)
+
+# ── LST DTR (Diurnal Temperature Range) ──────────────────────────────────────
+save_as_tif(
+  value_df     = month_snap(lst_dist_df, "lst_dtr_c"),
+  value_col    = "lst_dtr_c",
+  districts_sf = districts,
+  ref_raster   = ref_r,
+  out_path     = file.path(OUT_TIF, paste0("snapshot_LST_DTR_", ym_label, ".tif"))
+)
+
+# ── ERA5: temperature ─────────────────────────────────────────────────────────
+save_as_tif(
+  value_df     = month_snap(era5_dist_df, "temperature_celsius"),
+  value_col    = "temperature_celsius",
+  districts_sf = districts,
+  ref_raster   = ref_r,
+  out_path     = file.path(OUT_TIF,
+                            paste0("snapshot_temp_celsius_", ym_label, ".tif"))
+)
+
+# ── ERA5: dewpoint ────────────────────────────────────────────────────────────
+save_as_tif(
+  value_df     = month_snap(era5_dist_df, "dewpoint_celsius"),
+  value_col    = "dewpoint_celsius",
+  districts_sf = districts,
+  ref_raster   = ref_r,
+  out_path     = file.path(OUT_TIF,
+                            paste0("snapshot_dewpoint_celsius_", ym_label, ".tif"))
+)
+
+# ── ERA5: relative humidity ───────────────────────────────────────────────────
+save_as_tif(
+  value_df     = month_snap(era5_dist_df, "relative_humidity"),
+  value_col    = "relative_humidity",
+  districts_sf = districts,
+  ref_raster   = ref_r,
+  out_path     = file.path(OUT_TIF,
+                            paste0("snapshot_RH_pct_", ym_label, ".tif"))
+)
+```
+
+### Annual variables (NDWI, TCW, NTL)
+
+```{r snapshot_annual}
+# Helper: pull one year from a district-level annual data frame
+year_snap <- function(df, var_col,
+                       year_sel = SNAPSHOT_YEAR,
+                       name_col = DIST_NAME_COL) {
+  df |>
+    filter(year == year_sel) |>
+    select(all_of(c(name_col, var_col)))
+}
+
+# ── NDWI (dry season 2023) ───────────────────────────────────────────────────
+save_as_tif(
+  value_df     = year_snap(ndwi_dist_df, "ndwi"),
+  value_col    = "ndwi",
+  districts_sf = districts,
+  ref_raster   = ref_r,
+  out_path     = file.path(OUT_TIF, paste0("snapshot_NDWI_", SNAPSHOT_YEAR, ".tif"))
+)
+
+# ── TC Wetness (dry season 2023) ─────────────────────────────────────────────
+# TC Wetness can be negative (urban / bare) → FLT4S (signed float32)
+save_as_tif(
+  value_df     = year_snap(tcw_dist_df, "tc_wetness"),
+  value_col    = "tc_wetness",
+  districts_sf = districts,
+  ref_raster   = ref_r,
+  out_path     = file.path(OUT_TIF, paste0("snapshot_TCW_", SNAPSHOT_YEAR, ".tif")),
+  datatype     = "FLT4S"
+)
+
+# ── NTL raw radiance (annual 2023) ───────────────────────────────────────────
+save_as_tif(
+  value_df     = year_snap(ntl_dist_df, "ntl_rad"),
+  value_col    = "ntl_rad",
+  districts_sf = districts,
+  ref_raster   = ref_r,
+  out_path     = file.path(OUT_TIF, paste0("snapshot_NTL_rad_", SNAPSHOT_YEAR, ".tif"))
+)
+
+# ── NTL log-transformed (for visualization & modelling) ─────────────────────
+# Use this layer in QGIS with a YlOrRd ramp; omit raw NTL from model directly.
+save_as_tif(
+  value_df     = year_snap(ntl_dist_df, "ntl_log1p"),
+  value_col    = "ntl_log1p",
+  districts_sf = districts,
+  ref_raster   = ref_r,
+  out_path     = file.path(OUT_TIF, paste0("snapshot_NTL_log1p_", SNAPSHOT_YEAR, ".tif"))
+)
+```
+
+### Snapshot file audit
+
+```{r snapshot_audit}
+snap_files <- list.files(OUT_TIF, pattern = "^snapshot.*\\.tif$", full.names = TRUE)
+
+snap_check <- data.frame(
+  file    = basename(snap_files),
+  size_kb = round(file.size(snap_files) / 1024, 1)
+) |>
+  arrange(file) |>
+  mutate(status = ifelse(size_kb > 0, "OK", "EMPTY ⚠"))
+
+print(snap_check, row.names = FALSE)
+
+if (all(snap_check$status == "OK")) {
+  message("✓ All ", nrow(snap_check),
+          " snapshot TIF files saved (August 2023 / annual 2023).")
+} else {
+  warning("Empty TIF files found — check district join and value_col names.")
+}
+```
+
+---
+
+## Append to covariates.RDS
+
+```{r save_rds}
+existing_rds <- file.path(OUT_RDS, "covariates.RDS")
+
+if (!file.exists(existing_rds)) {
+  message("covariates.RDS not found — run 01_extract_rst.qmd first, then re-run this block.")
+} else {
+  covariate_shp <- readRDS(existing_rds)
+
+  # ── Long-run means for each covariate (full 2015–2025 period) ──────────────
+  ndvi_mean_kab <- ndvi_dist_df |>
+    group_by(!!sym(DIST_NAME_COL)) |>
+    summarise(ndvi_mean = mean(ndvi, na.rm = TRUE), .groups = "drop")
+
+  evi_mean_kab <- evi_dist_df |>
+    group_by(!!sym(DIST_NAME_COL)) |>
+    summarise(evi_mean  = mean(evi,  na.rm = TRUE), .groups = "drop")
+
+  lst_mean_kab <- lst_dist_df |>
+    group_by(!!sym(DIST_NAME_COL)) |>
+    summarise(lst_day_mean_c   = mean(lst_day_c,   na.rm = TRUE),
+              lst_night_mean_c = mean(lst_night_c, na.rm = TRUE),
+              lst_dtr_mean_c   = mean(lst_dtr_c,   na.rm = TRUE),
+              .groups = "drop")
+
+  era5_mean_kab <- era5_dist_df |>
+    group_by(!!sym(DIST_NAME_COL)) |>
+    summarise(temp_mean_c  = mean(temperature_celsius, na.rm = TRUE),
+              dew_mean_c   = mean(dewpoint_celsius,    na.rm = TRUE),
+              rh_mean_pct  = mean(relative_humidity,   na.rm = TRUE),
+              .groups = "drop")
+
+  ndwi_mean_kab <- ndwi_dist_df |>
+    group_by(!!sym(DIST_NAME_COL)) |>
+    summarise(ndwi_mean  = mean(ndwi,       na.rm = TRUE), .groups = "drop")
+
+  tcw_mean_kab <- tcw_dist_df |>
+    group_by(!!sym(DIST_NAME_COL)) |>
+    summarise(tcw_mean   = mean(tc_wetness, na.rm = TRUE), .groups = "drop")
+
+  ntl_mean_kab <- ntl_dist_df |>
+    group_by(!!sym(DIST_NAME_COL)) |>
+    summarise(ntl_rad_mean   = mean(ntl_rad,   na.rm = TRUE),
+              ntl_log1p_mean = mean(ntl_log1p, na.rm = TRUE),
+              .groups = "drop")
+
+  # ── Join all into covariate shapefile ───────────────────────────────────────
+  # setNames(DIST_NAME_COL, "nama_kab") handles possible column-name mismatches
+  # between covariates.RDS ("nama_kab") and the right-side tables (DIST_NAME_COL).
+  covariate_shp <- covariate_shp |>
+    left_join(ndvi_mean_kab,  by = setNames(DIST_NAME_COL, "nama_kab")) |>
+    left_join(evi_mean_kab,   by = setNames(DIST_NAME_COL, "nama_kab")) |>
+    left_join(lst_mean_kab,   by = setNames(DIST_NAME_COL, "nama_kab")) |>
+    left_join(era5_mean_kab,  by = setNames(DIST_NAME_COL, "nama_kab")) |>
+    left_join(ndwi_mean_kab,  by = setNames(DIST_NAME_COL, "nama_kab")) |>
+    left_join(tcw_mean_kab,   by = setNames(DIST_NAME_COL, "nama_kab")) |>
+    left_join(ntl_mean_kab,   by = setNames(DIST_NAME_COL, "nama_kab"))
+
+  saveRDS(covariate_shp, existing_rds)
+  message("✓ covariates.RDS updated.")
+  message("  New columns: ",
+          paste(c("ndvi_mean", "evi_mean",
+                  "lst_day_mean_c", "lst_night_mean_c", "lst_dtr_mean_c",
+                  "temp_mean_c", "dew_mean_c", "rh_mean_pct",
+                  "ndwi_mean", "tcw_mean",
+                  "ntl_rad_mean", "ntl_log1p_mean"), collapse = ", "))
+  message("  All columns: ", paste(names(covariate_shp), collapse = ", "))
+}
+```
+
+## Save to .CSV
+
+```{r save_csv}
+existing_csv <- file.path(OUT_CSV, "covariates.csv")
+if (file.exists(existing_csv)) {
+  covariate_csv <- read_csv(existing_csv)
+  
+  covariate_csv <- covariate_csv |>
+    left_join(ndvi_dist_df,  by = c("year", "month", "nama_kab")) |>
+    left_join(evi_dist_df,   by = c("year", "month", "nama_kab")) |>
+    left_join(lst_dist_df,   by = c("year", "month", "nama_kab")) |>
+    left_join(era5_dist_df,  by = c("year", "month", "nama_kab")) |>
+    left_join(ndwi_dist_df,  by = c("year", "nama_kab")) |>
+    left_join(tcw_dist_df,   by = c("year", "nama_kab")) |>
+    left_join(ntl_dist_df,   by = c("year", "nama_kab"))
+  
+  write_csv(covariate_csv, existing_csv)
+  message("✓ covariates.csv updated.")
+  message("  All columns: ", paste(names(covariate_csv), collapse = ", "))
+} else {
+  message("covariates.csv not found — run 01_extract_rst.qmd first, then re-run this block.")
+}
+```
+
+
+---
+
+## Session Info
+
+```{r session_info}
+sessionInfo()
+```

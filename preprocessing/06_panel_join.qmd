@@ -1,0 +1,46 @@
+---
+title: "0c.6 — Cross-checks & panel assembly"
+subtitle: "Cross-source collinearity · district × month panel"
+---
+
+This last preprocessing step joins every zonal-statistics table produced in
+0c.1–0c.5b into the final **district × year × month** panel read by
+`read_panel(cfg)` in Step 1 (`cfg$data_csv`, see `R/00_config.R`).
+
+::: {.callout-note}
+The chunks below are still **placeholders** — paste the R code for the
+cross-checks and the panel join here.
+:::
+
+## 1. Cross-checks & cross-source collinearity
+
+Check consistency and overlap between sources before merging.
+
+```{r checks}
+# TODO: paste R code for the cross-checks
+# - terrain: compare R zonal means vs QGIS → difference < 1 cm
+# - cross-source collinearity (Spearman + VIF):
+#   * TMF vs MapBiomas (deforestation / forest-share overlap)
+#   * ERA5 vs TerraClimate (tmax, tmin)
+#   * NDVI vs EVI vs TC Greenness vs TC Wetness
+# - report: data/processed/checks/collinearity_<disease>.csv
+```
+
+## 2. Assemble the district × month panel
+
+Join all zonal-statistics tables into the final `district × year × month`
+panel, with these rules:
+
+- **Monthly**: joined as is.
+- **Annual**: repeated 12 times (constant within a year).
+- **Static**: repeated for every month.
+
+```{r panel-join}
+# TODO: paste R code for the panel assembly
+# - panel skeleton: expand.grid(district_id, year ∈ 2015:2024, month ∈ 1:12)
+# - left_join each zonal-stats table in turn
+# - handle missing values (document NA rows before interpolation)
+#   * MODIS NDVI/EVI: 5 rows; LST night: 42 rows → zoo::na.approx per district
+# - convert annual population → monthly (repeat 12×)
+# - write: cfg$data_csv  (input to Step 1)
+```

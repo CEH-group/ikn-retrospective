@@ -1,0 +1,954 @@
+# Function Reference 
+
+```{r root-dir-app-fn, include=FALSE}
+knitr::opts_knit$set(root.dir = normalizePath(".."))
+```
+
+This appendix documents all **28 user-defined functions** organized across the 6 modular R scripts in `R/`. Every function is designed to be *outcome-agnostic* so the exact same modeling and diagnostic codebase runs interchangeably for **Malaria** (`malaria_cases`) and **Dengue** (`dengue_cases`), and can be readily extended to other regions or administrative resolutions (e.g., sub-district / *kecamatan* level).
+
+## Cross-Chapter & Script Function Call Map
+
+The master table below maps where each function is defined, which Quarto chapters (`.qmd`) invoke it directly, which batch runner scripts (`scripts/*.R`) or internal `R/*.R` modules call it, and which chapters consume its cached `.rds`/`.RData` artifacts.
+
+| Module File | Function | Direct Chapter Calls (`.qmd`) | Script / Internal Module Callers | Artifact Consumer Chapters |
+|---|---|---|---|---|
+| `R/00_setup_and_prep.R` | `theme_kaltim()` | Ch. 7, 8, 11 | `R/02_inla_gof_helpers.R` | Ch. 2, 7, 8, 11 |
+| `R/00_setup_and_prep.R` | `fmt_tbl()` | Ch. 1–11 (all analytical chapters) | — | Ch. 1–11 |
+| `R/00_setup_and_prep.R` | `save_step_artifact()` | Ch. 1–5 | `R/00_setup_and_prep.R`, `run_steps_01_05.R`, `run_steps_06_09.R`, `run_steps_10_11.R` | Ch. 1–11 |
+| `R/00_setup_and_prep.R` | `prepare_master_data()` | Ch. 1 | `run_steps_01_05.R` | Ch. 1–6, 10, 11 |
+| `R/01_eda_helpers.R` | `summarize_outcome_stats()` | Ch. 1 | `run_steps_01_05.R` | Ch. 1 |
+| `R/01_eda_helpers.R` | `plot_outcome_eda_suite()` | Ch. 1 | — | Ch. 1 |
+| `R/01_eda_helpers.R` | `summarize_covariates()` | — *(via cache)* | `run_steps_06_09.R` | Ch. 6 |
+| `R/01_eda_helpers.R` | `find_high_cor_pairs()` | — *(via cache)* | `run_steps_06_09.R` | Ch. 6 |
+| `R/01_eda_helpers.R` | `compute_vif_table()` | — *(via cache)* | `R/01_eda_helpers.R`, `run_steps_06_09.R` | Ch. 6, 9 |
+| `R/01_eda_helpers.R` | `prune_by_vif()` | — *(via cache)* | `R/04_cov_lag_dlnm_helpers.R`, `run_steps_06_09.R` | Ch. 6, 9 |
+| `R/02_inla_gof_helpers.R` | `compare_likelihoods()` | Ch. 2 | `run_steps_01_05.R` | Ch. 2–5, 7–11 |
+| `R/02_inla_gof_helpers.R` | `plot_pit_diagnostics()` | Ch. 2 | — | Ch. 2 |
+| `R/02_inla_gof_helpers.R` | `extract_ghr_gof_table()` | — *(internal)* | `R/03`, `R/04`, `R/05` | Ch. 3–5, 8–11 |
+| `R/02_inla_gof_helpers.R` | `extract_irr_table()` | — *(internal)* | `R/04`, `R/05` | Ch. 7, 9, 10, 11 |
+| `R/03_re_selection_helpers.R` | `get_pc_prior_strings()` | — *(internal)* | `R/03_re_selection_helpers.R` | Ch. 3–5 |
+| `R/03_re_selection_helpers.R` | `fit_candidate_re_formulas()` | — *(internal)* | `R/03`, `R/05`, `run_steps_10_11.R` | Ch. 3–5, 10 |
+| `R/03_re_selection_helpers.R` | `fit_temporal_re_candidates()` | Ch. 3 | `run_steps_01_05.R` | Ch. 3, 5 |
+| `R/03_re_selection_helpers.R` | `fit_spatial_re_candidates()` | Ch. 4 | `run_steps_01_05.R` | Ch. 4 |
+| `R/03_re_selection_helpers.R` | `fit_spatiotemporal_re_candidates()` | Ch. 5 | `run_steps_01_05.R` | Ch. 5, 10 |
+| `R/04_cov_lag_dlnm_helpers.R` | `screen_univariate_covariates()` | — *(via cache)* | `run_steps_06_09.R` | Ch. 7, 9 |
+| `R/04_cov_lag_dlnm_helpers.R` | `build_lagged_climate_data()` | — *(via cache)* | `run_steps_06_09.R` | Ch. 8–11 |
+| `R/04_cov_lag_dlnm_helpers.R` | `screen_lagged_and_dlnm()` | — *(via cache)* | `run_steps_06_09.R` | Ch. 8, 9 |
+| `R/04_cov_lag_dlnm_helpers.R` | `run_multivariate_drop_one()` | — *(via cache)* | `run_steps_06_09.R` | Ch. 9, 10 |
+| `R/05_ikn_and_predict_helpers.R` | `combine_re_and_covariates()` | — *(via cache)* | `run_steps_10_11.R` | Ch. 10, 11 |
+| `R/05_ikn_and_predict_helpers.R` | `simulate_inla_ppd_counts()` | — *(internal)* | `R/05_ikn_and_predict_helpers.R` | Ch. 11 |
+| `R/05_ikn_and_predict_helpers.R` | `evaluate_ikn_hypothesis()` | — *(via cache)* | `run_steps_10_11.R` | Ch. 11 |
+| `R/05_ikn_and_predict_helpers.R` | `calc_crps_sample()` | — *(internal)* | `R/05_ikn_and_predict_helpers.R` | Ch. 11 |
+| `R/05_ikn_and_predict_helpers.R` | `run_rolling_origin_cv()` | — *(via cache)* | `run_steps_10_11.R` | Ch. 11 |
+
+### Inter-Module Dependency Flow
+
+```mermaid
+flowchart LR
+  M0["R/00_setup_and_prep.R<br/>(Panel, Graph, I/O, Theme)"]
+  M1["R/01_eda_helpers.R<br/>(GHRexplore EDA & VIF)"]
+  M2["R/02_inla_gof_helpers.R<br/>(Likelihood, PIT, GoF, IRR)"]
+  M3["R/03_re_selection_helpers.R<br/>(Temporal, Spatial, ST-RE)"]
+  M4["R/04_cov_lag_dlnm_helpers.R<br/>(Univariate, Lag 1-6, DLNM, Drop-1)"]
+  M5["R/05_ikn_and_predict_helpers.R<br/>(RE+Cov, IKN DiD, PPD, CV)"]
+
+  M0 --> M1
+  M0 --> M2
+  M2 --> M3
+  M1 --> M4
+  M2 --> M4
+  M2 --> M5
+  M3 --> M5
+  M4 --> M5
+```
+
+---
+
+## Module 1: `R/00_setup_and_prep.R`
+
+Loads all core packages (`INLA`, `GHRexplore`, `GHRmodel`, `sf`, `spdep`, `dlnm`, `dplyr`, `tidyr`, `ggplot2`, `knitr`, `kableExtra`, `patchwork`, `Matrix`), defines the book-wide plotting theme, table formatting, dual-format caching utilities, and builds the spatially aligned master panel.
+
+### `theme_kaltim()`
+
+```r
+theme_kaltim(base_size = 11)
+```
+
+- **Purpose:** Provides a clean, consistent `ggplot2` theme across all custom figures in the book (bold titles, muted subtitles, bottom legend, no minor grid lines).
+- **Called in:** Ch. 7 (`07_univariate_screening.qmd`), Ch. 8 (`08_lagged_and_dlnm.qmd`), Ch. 11 (`11_ikn_impact_and_validation.qmd`), and internally inside `plot_pit_diagnostics()` (`R/02_inla_gof_helpers.R`).
+- **Arguments:**
+
+| Argument | Default | Type | Description |
+|---|---|---|---|
+| `base_size` | `11` | numeric | Base font size (in pt) for all plot text elements. |
+
+- **Returns:** A `ggplot2` `theme` object.
+- **Usage Pattern:**
+
+```r
+ggplot(df, aes(x = date, y = malaria_inc_100k)) +
+  geom_line() +
+  theme_kaltim(base_size = 11)
+```
+
+---
+
+### `fmt_tbl()`
+
+```r
+fmt_tbl(df, caption = NULL, digits = 3, scroll = FALSE)
+```
+
+- **Purpose:** Formats any `data.frame` into a publication-ready table using `knitr::kable()` and `kableExtra` (striped/hover HTML styling, thousands separators, and optional scrollable container).
+- **Called in:** All analytical chapters (Ch. 1 through Ch. 11).
+- **Arguments:**
+
+| Argument | Default | Type | Description |
+|---|---|---|---|
+| `df` | *(required)* | `data.frame` | Data table to render. |
+| `caption` | `NULL` | character | Table caption/title. |
+| `digits` | `3` | integer | Number of decimal places for numeric columns. |
+| `scroll` | `FALSE` | logical | When `TRUE` in HTML output, wraps the table in a `420px` scrollable box (ideal for wide or 59-row screening tables). |
+
+- **Returns:** A `knitr_kable` object ready for Quarto rendering.
+- **Usage Pattern:**
+
+```r
+fmt_tbl(
+  step07_uni$malaria$gof,
+  caption = "Univariate Covariate Screening — Malaria",
+  digits = 3,
+  scroll = TRUE
+)
+```
+
+---
+
+### `save_step_artifact()`
+
+```r
+save_step_artifact(obj, step_name, out_dir = "outputs/data")
+```
+
+- **Purpose:** Saves pipeline stage outputs in both `.rds` (for fast direct loading via `readRDS()`) and `.RData` (for environment loading via `load()`).
+- **Called in:** Ch. 1–5 (fallback when cache is absent), internally inside `prepare_master_data()`, and across all `scripts/run_steps_*.R` runners.
+- **Arguments:**
+
+| Argument | Default | Type | Description |
+|---|---|---|---|
+| `obj` | *(required)* | any R object | Object (typically a structured `list`) produced by a pipeline stage. |
+| `step_name` | *(required)* | character | Base filename without extension (also used as the saved object name inside `.RData`). |
+| `out_dir` | `"outputs/data"` | character | Destination directory (created recursively if missing). |
+
+- **Returns:** An invisible `list` containing full `rds` and `rdata` file paths.
+- **Usage Pattern:**
+
+```r
+save_step_artifact(step02_lik, "step02_likelihood")
+# Reload in downstream chapters:
+step02_lik <- readRDS("outputs/data/step02_likelihood.rds")
+```
+
+---
+
+### `prepare_master_data()`
+
+```r
+prepare_master_data(
+  csv_path = "data/csv/all_cases_lagged_2015-2024.csv",
+  shp_path = "data/rds/admin_shp.RDS",
+  graph_out = "outputs/graphs/nb_aligned.graph",
+  save_outputs = TRUE
+)
+```
+
+- **Purpose:** Assembles and validates the master modeling panel: sorts observations by `(district_idx, time_idx)`, constructs INLA integer indices (`year_idx`, `month_idx`, `st_idx`, plus duplicate indices `district_idx2`, `year_idx2`, etc.), creates positive-signed forest loss (`mb_forest_loss_pos = -forest_loss_pp`), aligns `admin_shp.RDS` row order 1:1 with `district_idx` (`1..10`), regenerates the Queen contiguity graph `nb_aligned.graph` via `spdep::poly2nb()` and `spdep::nb2INLA()`, and organizes clean covariate domains (excluding the anomalous 2023 Esri LULC while retaining `twi`).
+- **Called in:** Ch. 1 (`01_outcome_exploration.qmd`) and `scripts/run_steps_01_05.R`.
+- **Arguments:**
+
+| Argument | Default | Type | Description |
+|---|---|---|---|
+| `csv_path` | `"data/csv/all_cases_lagged_2015-2024.csv"` | character | Path to the primary panel CSV (1,200 rows × 211 columns). |
+| `shp_path` | `"data/rds/admin_shp.RDS"` | character | Path to the `sf` polygon object of East Kalimantan's 10 districts/cities. |
+| `graph_out` | `"outputs/graphs/nb_aligned.graph"` | character | Output path for the regenerated INLA adjacency graph file. |
+| `save_outputs` | `TRUE` | logical | When `TRUE`, automatically saves `master` to `outputs/data/master_panel.rds` and `.RData`. |
+
+- **Returns:** A `list` containing `df`, `shp`, `dist_lookup`, `nb`, `nb_summary`, `graph_path`, `graph_rel`, `covariate_domains`, `outcomes`, `offset_col`, and `created_at`.
+- **Usage Pattern:**
+
+```r
+source("R/00_setup_and_prep.R")
+master <- prepare_master_data(save_outputs = TRUE)
+head(master$nb_summary)
+```
+
+---
+
+## Module 2: `R/01_eda_helpers.R`
+
+Provides reusable descriptive summaries, `GHRexplore` visualization suites, Spearman correlation screening, and iterative VIF pruning helpers.
+
+### `summarize_outcome_stats()`
+
+```r
+summarize_outcome_stats(df, outcome_col)
+```
+
+- **Purpose:** Computes comprehensive epidemiological summaries (overall, by district, and by year), including overdispersion ratio (`var_to_mean`), zero-month percentage (`pct_zeros`), and incidence rates per 100,000 population.
+- **Called in:** Ch. 1 (`01_outcome_exploration.qmd`) and `scripts/run_steps_01_05.R`.
+- **Arguments:**
+
+| Argument | Default | Type | Description |
+|---|---|---|---|
+| `df` | *(required)* | `data.frame` | Master panel table (`master$df`). |
+| `outcome_col` | *(required)* | character | Case count column name (`"malaria_cases"` or `"dengue_cases"`). |
+
+- **Returns:** A `list` with three summary tables: `overall`, `by_district`, and `by_year`.
+- **Usage Pattern:**
+
+```r
+mal_stats <- summarize_outcome_stats(master$df, "malaria_cases")
+den_stats <- summarize_outcome_stats(master$df, "dengue_cases")
+```
+
+---
+
+### `plot_outcome_eda_suite()`
+
+```r
+plot_outcome_eda_suite(df, shp, outcome_col, label = outcome_col, palette = "Purp")
+```
+
+- **Purpose:** Generates 6 standardized `GHRexplore` visualizations in a single call: monthly count time series (`plot_timeseries`), monthly incidence time series, spatio-temporal heatmap (`plot_heatmap`), seasonal profiles (`plot_seasonality`), overall 2015–2024 choropleth map (`plot_map`, `aggregate_time = "all"`), and annual spatial evolution facets (`aggregate_time = "year"`).
+- **Called in:** Ch. 1 (`01_outcome_exploration.qmd`).
+- **Arguments:**
+
+| Argument | Default | Type | Description |
+|---|---|---|---|
+| `df` | *(required)* | `data.frame` | Master panel containing `date`, `district_name`, and `population`. |
+| `shp` | *(required)* | `sf` | Aligned district shapefile (`master$shp`). |
+| `outcome_col` | *(required)* | character | Case count column name (`"malaria_cases"` or `"dengue_cases"`). |
+| `label` | `outcome_col` | character | Human-readable disease label for plot titles (e.g., `"Malaria"`, `"Dengue"`). |
+| `palette` | `"Purp"` | character | `GHRexplore` / `RColorBrewer` palette name (e.g., `"Reds"`, `"Blues"`). |
+
+- **Returns:** A named `list` of 6 `ggplot` objects: `ts_counts`, `ts_inc`, `heatmap`, `seasonality`, `map_overall`, and `map_yearly`.
+- **Usage Pattern:**
+
+```r
+mal_plots <- plot_outcome_eda_suite(df, shp, "malaria_cases", label = "Malaria", palette = "Reds")
+mal_plots$heatmap
+mal_plots$map_overall
+```
+
+---
+
+### `summarize_covariates()`
+
+```r
+summarize_covariates(df, cov_vars)
+```
+
+- **Purpose:** Computes univariate distributional statistics (`n_na`, `mean`, `sd`, quartiles, min/max) alongside bivariate Spearman correlations of each covariate with `malaria_inc_100k` and `dengue_inc_100k`.
+- **Called in:** `scripts/run_steps_06_09.R` (displayed in Ch. 6 `06_covariate_exploration.qmd`).
+- **Arguments:**
+
+| Argument | Default | Type | Description |
+|---|---|---|---|
+| `df` | *(required)* | `data.frame` | Master panel table. |
+| `cov_vars` | *(required)* | character vector | Numeric covariate column names to summarize. |
+
+- **Returns:** A `data.frame` with one row per covariate.
+- **Usage Pattern:**
+
+```r
+cov_summary <- summarize_covariates(master$df, all_raw_covs)
+```
+
+---
+
+### `find_high_cor_pairs()`
+
+```r
+find_high_cor_pairs(df, cov_vars, threshold = 0.75)
+```
+
+- **Purpose:** Identifies all unique covariate pairs whose absolute Spearman correlation meets or exceeds `threshold` for multicollinearity auditing.
+- **Called in:** `scripts/run_steps_06_09.R` (displayed in Ch. 6 `06_covariate_exploration.qmd`).
+- **Arguments:**
+
+| Argument | Default | Type | Description |
+|---|---|---|---|
+| `df` | *(required)* | `data.frame` | Master panel table. |
+| `cov_vars` | *(required)* | character vector | Numeric covariate column names. |
+| `threshold` | `0.75` | numeric | Minimum $|r_s|$ cutoff for flagging collinear pairs. |
+
+- **Returns:** A `data.frame` (`var1`, `var2`, `spearman_r`) sorted descending by $|r_s|$.
+- **Usage Pattern:**
+
+```r
+high_cor <- find_high_cor_pairs(master$df, all_raw_covs, threshold = 0.75)
+```
+
+---
+
+### `compute_vif_table()`
+
+```r
+compute_vif_table(df, cov_vars)
+```
+
+- **Purpose:** Computes Variance Inflation Factors ($\text{VIF}_j = 1 / (1 - R_j^2)$) across a numeric covariate set via auxiliary OLS regressions.
+- **Called in:** `scripts/run_steps_06_09.R` (Ch. 6) and internally inside `prune_by_vif()`.
+- **Arguments:**
+
+| Argument | Default | Type | Description |
+|---|---|---|---|
+| `df` | *(required)* | `data.frame` | Data frame evaluated on complete cases across `cov_vars`. |
+| `cov_vars` | *(required)* | character vector | Numeric predictor column names. |
+
+- **Returns:** A `data.frame` (`variable`, `vif`) sorted descending by VIF.
+- **Usage Pattern:**
+
+```r
+vif_tbl <- compute_vif_table(master$df, core_eda_vars)
+```
+
+---
+
+### `prune_by_vif()`
+
+```r
+prune_by_vif(df, cov_vars, vif_threshold = 10, protected = character(0))
+```
+
+- **Purpose:** Iteratively removes the highest-VIF covariate exceeding `vif_threshold` until all remaining unprotected predictors satisfy $\text{VIF} \le \text{vif\_threshold}$.
+- **Called in:** `scripts/run_steps_06_09.R` (Ch. 6) and internally inside `run_multivariate_drop_one()` (`R/04_cov_lag_dlnm_helpers.R`, Ch. 9).
+- **Arguments:**
+
+| Argument | Default | Type | Description |
+|---|---|---|---|
+| `df` | *(required)* | `data.frame` | Evaluation panel data. |
+| `cov_vars` | *(required)* | character vector | Initial candidate covariate set. |
+| `vif_threshold` | `10` | numeric | Maximum allowable VIF. |
+| `protected` | `character(0)` | character vector | Priority variables exempt from pruning (e.g., `c("twi", "precip", "temp")`). |
+
+- **Returns:** A `list` containing `kept` (retained covariate names), `final_vif` (final VIF table), and `dropped_log` (step-by-step removal history).
+- **Usage Pattern:**
+
+```r
+vif_res <- prune_by_vif(df, core_eda_vars, vif_threshold = 10, protected = c("twi", "precip", "temp"))
+vif_res$kept
+```
+
+---
+
+## Module 3: `R/02_inla_gof_helpers.R`
+
+Handles count likelihood selection (DIC, WAIC, CPO/LMS, PIT diagnostics) and standardized GoF/IRR extraction from `GHRmodels` objects.
+
+### `compare_likelihoods()`
+
+```r
+compare_likelihoods(
+  df,
+  outcome_col,
+  offset_col = "population",
+  families = c(
+    "poisson", "nbinomial",
+    "zeroinflatedpoisson0", "zeroinflatedpoisson1",
+    "zeroinflatednbinomial0", "zeroinflatednbinomial1"
+  ),
+  nthreads = 4
+)
+```
+
+- **Purpose:** Fits intercept-only models (`outcome ~ 1 + offset(log(population))`) across candidate INLA count likelihoods, computing DIC, WAIC, LMS ($-\overline{\log \text{CPO}}$), CPO failure rate, PIT Kolmogorov–Smirnov calibration statistics, MAE, and RMSE, then selects the optimal family (preferring parsimonious `nbinomial` if $\Delta\text{WAIC} \le 2$ against zero-inflated variants).
+- **Called in:** Ch. 2 (`02_likelihood_selection.qmd`) and `scripts/run_steps_01_05.R`.
+- **Arguments:**
+
+| Argument | Default | Type | Description |
+|---|---|---|---|
+| `df` | *(required)* | `data.frame` | Master panel table. |
+| `outcome_col` | *(required)* | character | Case count outcome (`"malaria_cases"` / `"dengue_cases"`). |
+| `offset_col` | `"population"` | character | Population denominator column (natural-log transformed internally). |
+| `families` | 6 INLA count families | character vector | Candidate likelihood family strings supported by `INLA::inla()`. |
+| `nthreads` | `4` | integer | Number of CPU threads for INLA. |
+
+- **Returns:** A `list` containing `outcome`, `gof`, `pit_df`, `best_family`, and `ghr_null` (baseline `GHRmodels` object).
+- **Usage Pattern:**
+
+```r
+lik_mal <- compare_likelihoods(master$df, "malaria_cases", offset_col = "population", nthreads = 4)
+lik_mal$best_family
+```
+
+---
+
+### `plot_pit_diagnostics()`
+
+```r
+plot_pit_diagnostics(lik_res, label = lik_res$outcome)
+```
+
+- **Purpose:** Renders faceted Probability Integral Transform (PIT) histograms across all evaluated likelihoods with a dashed $\text{Uniform}(0,1)$ reference line at density = 1.0.
+- **Called in:** Ch. 2 (`02_likelihood_selection.qmd`).
+- **Arguments:**
+
+| Argument | Default | Type | Description |
+|---|---|---|---|
+| `lik_res` | *(required)* | `list` | Output returned by `compare_likelihoods()`. |
+| `label` | `lik_res$outcome` | character | Disease label used in the plot title. |
+
+- **Returns:** A faceted `ggplot` object.
+- **Usage Pattern:**
+
+```r
+plot_pit_diagnostics(step02_lik$dengue, label = "Dengue")
+```
+
+---
+
+### `extract_ghr_gof_table()`
+
+```r
+extract_ghr_gof_table(ghr_mod, label_map = NULL, sort_by = "waic")
+```
+
+- **Purpose:** Extracts a clean, ranked goodness-of-fit summary table (`dic`, `delta_dic`, `waic`, `delta_waic`, `lms`, `mae`, `rmse`, `crps`, `r2dev`) from any `GHRmodels` object with human-readable model labels.
+- **Called in:** Internally across `R/03_re_selection_helpers.R`, `R/04_cov_lag_dlnm_helpers.R`, and `R/05_ikn_and_predict_helpers.R` (Ch. 3–5, 8–11).
+- **Arguments:**
+
+| Argument | Default | Type | Description |
+|---|---|---|---|
+| `ghr_mod` | *(required)* | `GHRmodels` | Fitted object from `GHRmodel::fit_models()` or `GHRmodel::stack_models()`. |
+| `label_map` | `NULL` | named character vector | Mapping `c(model_id = "Descriptive Label")`. |
+| `sort_by` | `"waic"` | character | Metric column used to rank rows ascending. |
+
+- **Returns:** A ranked `data.frame` of GoF metrics.
+- **Usage Pattern:**
+
+```r
+gof_tbl <- extract_ghr_gof_table(ghr_fit, label_map = lmap, sort_by = "waic")
+```
+
+---
+
+### `extract_irr_table()`
+
+```r
+extract_irr_table(ghr_mod, mod_id, drop_intercept = TRUE)
+```
+
+- **Purpose:** Exponentiates log-scale fixed effects from a `GHRmodels` object into Incidence Rate Ratios (`irr`, `irr_lci`, `irr_median`, `irr_uci`) with a Bayesian credibility indicator (`credible_nonzero`: 95% CrI excluding 1).
+- **Called in:** Internally in `R/04_cov_lag_dlnm_helpers.R` (Ch. 7, 9) and `R/05_ikn_and_predict_helpers.R` (Ch. 10, 11).
+- **Arguments:**
+
+| Argument | Default | Type | Description |
+|---|---|---|---|
+| `ghr_mod` | *(required)* | `GHRmodels` | Fitted `GHRmodels` object. |
+| `mod_id` | *(required)* | character | Model identifier key in `ghr_mod$fixed`. |
+| `drop_intercept` | `TRUE` | logical | When `TRUE`, excludes `(Intercept)` from the output table. |
+
+- **Returns:** A `data.frame` (`term`, `log_rr_mean`, `log_rr_sd`, `irr`, `irr_lci`, `irr_median`, `irr_uci`, `credible_nonzero`).
+- **Usage Pattern:**
+
+```r
+irr_did <- extract_irr_table(step11_ikn$dengue$ghr_models, step11_ikn$dengue$mid_did)
+```
+
+---
+
+## Module 4: `R/03_re_selection_helpers.R`
+
+Automates temporal, spatial, and combined spatio-temporal random effect selection using Penalized Complexity (PC) priors through `GHRmodel`.
+
+### `get_pc_prior_strings()`
+
+```r
+get_pc_prior_strings()
+```
+
+- **Purpose:** Returns standardized PC prior specification strings for `iid`/`rw1`/`rw2` (`prec_pc`: $P(\sigma > 1) = 0.01$), `ar1` (`ar1_pc`: $\text{pc.cor1}(0.5, 0.75)$), and `bym2` (`bym2_pc`: $\phi \sim \text{pc}(0.5, 0.5)$).
+- **Called in:** Internally inside `fit_temporal_re_candidates()`, `fit_spatial_re_candidates()`, and `fit_spatiotemporal_re_candidates()`.
+- **Arguments:** None.
+- **Returns:** Named `list` of 3 `hyper` specification strings (`prec_pc`, `ar1_pc`, `bym2_pc`).
+- **Usage Pattern:**
+
+```r
+pr <- get_pc_prior_strings()
+sprintf("f(time_idx, model = 'rw2', scale.model = TRUE, hyper = %s)", pr$prec_pc)
+```
+
+---
+
+### `fit_candidate_re_formulas()`
+
+```r
+fit_candidate_re_formulas(
+  df,
+  outcome_col,
+  family,
+  re_specs,
+  offset_col = "population",
+  name_prefix = "re_",
+  nthreads = 4
+)
+```
+
+- **Purpose:** Generic engine for comparing INLA formulas with **heterogeneous random-effect structures** (because `GHRmodel::as_GHRformulas()` requires identical RE terms within a single batch). Fits each specification via `GHRmodel::fit_models()`, stacks them via `GHRmodel::stack_models(..., vs_first = TRUE)`, and includes a direct `INLA::inla()` fallback for models with multi-row precision tables (e.g., classic `bym`) not parsed by `GHRmodel 0.1.1`.
+- **Called in:** Internally in `R/03_re_selection_helpers.R` (Ch. 3–5), `R/05_ikn_and_predict_helpers.R` (Ch. 10), and `scripts/run_steps_10_11.R` (interaction sensitivity check).
+- **Arguments:**
+
+| Argument | Default | Type | Description |
+|---|---|---|---|
+| `df` | *(required)* | `data.frame` | Modeling panel data. |
+| `outcome_col` | *(required)* | character | Case count outcome column. |
+| `family` | *(required)* | character | Winning likelihood family from Step 2. |
+| `re_specs` | *(required)* | named `list` | Formula right-hand-side strings (excluding `outcome ~ 1 +`); `""` fits the Null model. |
+| `offset_col` | `"population"` | character | Population denominator column (log-transformed automatically). |
+| `name_prefix` | `"re_"` | character | Prefix assigned to `model_id` entries. |
+| `nthreads` | `4` | integer | Number of CPU threads for INLA. |
+
+- **Returns:** A `list` with `ghr_models`, `indiv_models`, `label_map`, `re_specs`, and `gof`.
+- **Usage Pattern:**
+
+```r
+res <- fit_candidate_re_formulas(
+  df = master$df, outcome_col = "dengue_cases", family = "nbinomial",
+  re_specs = list("Null" = "", "RW1" = "f(time_idx, model = 'rw1', scale.model = TRUE)"),
+  name_prefix = "demo_"
+)
+```
+
+---
+
+### `fit_temporal_re_candidates()`
+
+```r
+fit_temporal_re_candidates(
+  df,
+  outcome_col,
+  family,
+  offset_col = "population",
+  nthreads = 4
+)
+```
+
+- **Purpose:** Evaluates 12 temporal RE candidates (`T0_Null`, `T1_Time_IID`, `T2_Time_RW1`, `T3_Time_RW2`, `T4_Time_AR1`, and cyclic `month_idx` + `year_idx` combinations `T5`–`T11`) and selects the lowest-WAIC temporal structure.
+- **Called in:** Ch. 3 (`03_temporal_re.qmd`) and `scripts/run_steps_01_05.R`.
+- **Arguments:** Same standard INLA arguments as `fit_candidate_re_formulas()`.
+- **Returns:** Output of `fit_candidate_re_formulas()` augmented with `best_label`, `best_model_id`, `best_term`, `outcome`, and `family`.
+- **Usage Pattern:**
+
+```r
+temp_den <- fit_temporal_re_candidates(master$df, "dengue_cases", family = "nbinomial")
+temp_den$best_label
+```
+
+---
+
+### `fit_spatial_re_candidates()`
+
+```r
+fit_spatial_re_candidates(
+  df,
+  outcome_col,
+  family,
+  graph_path,
+  offset_col = "population",
+  nthreads = 4
+)
+```
+
+- **Purpose:** Evaluates 6 spatial RE candidates (`S0_Null`, `S1_Spatial_IID`, `S2_Spatial_Besag`, `S3_Spatial_BesagProper`, `S4_Spatial_BYM`, `S5_Spatial_BYM2`) on the aligned adjacency graph `graph_path`.
+- **Called in:** Ch. 4 (`04_spatial_re.qmd`) and `scripts/run_steps_01_05.R`.
+- **Arguments:**
+
+| Argument | Default | Type | Description |
+|---|---|---|---|
+| `df`, `outcome_col`, `family`, `offset_col`, `nthreads` | see above | — | Standard INLA modeling parameters. |
+| `graph_path` | *(required)* | character | Path to aligned INLA graph (`master$graph_path`, i.e., `outputs/graphs/nb_aligned.graph`). |
+
+- **Returns:** A `list` containing `ghr_models`, `gof`, `best_label`, `best_model_id`, `best_term`, and `spatial_specs`.
+- **Usage Pattern:**
+
+```r
+spat_mal <- fit_spatial_re_candidates(
+  master$df, "malaria_cases",
+  family = "zeroinflatednbinomial0",
+  graph_path = master$graph_path
+)
+```
+
+---
+
+### `fit_spatiotemporal_re_candidates()`
+
+```r
+fit_spatiotemporal_re_candidates(
+  df,
+  outcome_col,
+  family,
+  best_temp_term,
+  graph_path,
+  offset_col = "population",
+  nthreads = 4
+)
+```
+
+- **Purpose:** Locks the winning temporal RE from Step 3 (`best_temp_term`) and pairs it with 5 separable spatial RE candidates (`ST1`–`ST5`), a temporal-only baseline (`ST0`), and 2 space–time interaction extensions (`ST6`: Type-I `st_idx` IID; `ST7`: district-replicated year IID).
+- **Called in:** Ch. 5 (`05_spatiotemporal_re.qmd`) and `scripts/run_steps_01_05.R`.
+- **Arguments:**
+
+| Argument | Default | Type | Description |
+|---|---|---|---|
+| `best_temp_term` | *(required)* | character | Winning temporal formula term (`step03_temp[[nm]]$best_term`). |
+| `graph_path` | *(required)* | character | Path to aligned adjacency graph (`master$graph_path`). |
+| `df`, `outcome_col`, `family`, `offset_col`, `nthreads` | see above | — | Standard INLA modeling parameters. |
+
+- **Returns:** A `list` containing `ghr_models`, `gof`, `best_separable_label`, `best_separable_term`, `best_overall_label`, `best_overall_model_id`, and `best_overall_term`.
+- **Usage Pattern:**
+
+```r
+st_mal <- fit_spatiotemporal_re_candidates(
+  master$df, "malaria_cases",
+  family = step02_lik$malaria$best_family,
+  best_temp_term = step03_temp$malaria$best_term,
+  graph_path = master$graph_path
+)
+```
+
+---
+
+## Module 5: `R/04_cov_lag_dlnm_helpers.R`
+
+Implements all fixed-effect covariate selection stages without random effects: univariate screening (Ch. 7), lags 1–6 & DLNM (Ch. 8), and full-to-backward drop-one multivariate selection (Ch. 9).
+
+### `screen_univariate_covariates()`
+
+```r
+screen_univariate_covariates(
+  df,
+  outcome_col,
+  family,
+  cov_vars_z,
+  offset_col = "population",
+  dwaic_cutoff = -2.0,
+  nthreads = 4
+)
+```
+
+- **Purpose:** Screens standardized covariates one by one against the Null model (`outcome ~ 1` vs. `outcome ~ 1 + x_z`, no RE) using `GHRmodel::cov_uni()`, `write_inla_formulas(..., baseline = TRUE)`, and `fit_models()`, returning ΔDIC, ΔWAIC, LMS, deviance $R^2$, and IRR (95% CrI).
+- **Called in:** `scripts/run_steps_06_09.R` (results used in Ch. 7 & Ch. 9).
+- **Arguments:**
+
+| Argument | Default | Type | Description |
+|---|---|---|---|
+| `df`, `outcome_col`, `family`, `offset_col`, `nthreads` | see above | — | Standard INLA modeling parameters. |
+| `cov_vars_z` | *(required)* | character vector | Standardized (`_z`) candidate covariate column names. |
+| `dwaic_cutoff` | `-2.0` | numeric | Minimum ΔWAIC and ΔDIC improvement over Null required to flag `improves_null = TRUE`. |
+
+- **Returns:** A `list` with `outcome`, `family`, `ghr_models`, `gof`, and `selected_raw`.
+- **Usage Pattern:**
+
+```r
+uni_mal <- screen_univariate_covariates(
+  master$df, "malaria_cases",
+  family = step02_lik$malaria$best_family,
+  cov_vars_z = step06_eda$all_z_covs
+)
+```
+
+---
+
+### `build_lagged_climate_data()`
+
+```r
+build_lagged_climate_data(
+  df,
+  climate_vars_z = c(
+    "precip_z", "tmax_z", "tmin_z", "temp_z",
+    "humidity_z", "ONI_z", "DMI_z", "PDSI_z",
+    "vpd_z", "lst_day_z", "lst_night_z", "ndvi_z"
+  ),
+  max_lag = 6L
+)
+```
+
+- **Purpose:** Generates district-grouped monthly lag columns `.l1` through `.l{max_lag}` via `GHRmodel::lag_cov()` and slices the shared complete-case evaluation panel (`time_idx > max_lag`, 1,140 rows for `max_lag = 6`) so DIC/WAIC remain strictly comparable across lags 0–6 and DLNMs.
+- **Called in:** `scripts/run_steps_06_09.R` (`df_eval` is shared across Ch. 8–11).
+- **Arguments:**
+
+| Argument | Default | Type | Description |
+|---|---|---|---|
+| `df` | *(required)* | `data.frame` | Master panel containing `district_idx` and `time_idx`. |
+| `climate_vars_z` | 12 monthly climate/veg `_z` vars | character vector | Monthly variables to lag. |
+| `max_lag` | `6L` | integer | Maximum lag horizon in months. |
+
+- **Returns:** A `list` containing `df_lag` (1,200 rows), `df_eval` (1,140 complete-case rows), `climate_vars_z`, `max_lag`, and `n_eval`.
+- **Usage Pattern:**
+
+```r
+lag_obj <- build_lagged_climate_data(master$df, max_lag = 6L)
+dim(lag_obj$df_eval) # 1,140 rows
+```
+
+---
+
+### `screen_lagged_and_dlnm()`
+
+```r
+screen_lagged_and_dlnm(
+  lag_obj,
+  outcome_col,
+  family,
+  dlnm_vars_z = c("precip_z", "temp_z", "tmax_z", "humidity_z", "ONI_z", "DMI_z", "PDSI_z"),
+  offset_col = "population",
+  nthreads = 4
+)
+```
+
+- **Purpose:** Benchmarks three delayed-effect modeling approaches on `df_eval` (without RE): **(8A)** single-lag screening (lags 0–6), **(8B)** 2-way, 3-way, and full multi-lag combinations across orthogonal climate axes, and **(8C)** **DLNMs** via `GHRmodel::crossbasis_inla()` (natural cubic splines, `df = 2` on exposure & lag) and `GHRmodel::crosspred_inla()` (`vcov = TRUE`).
+- **Called in:** `scripts/run_steps_06_09.R` (displayed in Ch. 8 and passed to Ch. 9).
+- **Arguments:**
+
+| Argument | Default | Type | Description |
+|---|---|---|---|
+| `lag_obj` | *(required)* | `list` | Output from `build_lagged_climate_data()`. |
+| `outcome_col`, `family`, `offset_col`, `nthreads` | see above | — | Standard INLA modeling parameters. |
+| `dlnm_vars_z` | 7 core climate `_z` vars | character vector | Climate covariates used to construct DLNM cross-basis matrices and `crosspred_inla()` predictions. |
+
+- **Returns:** A `list` containing `fit_single`, `single_gof`, `best_lag_per_var`, `top_axis_terms`, `fit_multi`, `multi_gof`, `cb_list`, `cb_formula_terms`, `cb_data`, `fit_dlnm`, `dlnm_gof`, `crosspreds`, and `summary_compare`.
+- **Usage Pattern:**
+
+```r
+lag_den <- screen_lagged_and_dlnm(lag_obj, "dengue_cases", family = "nbinomial")
+GHRmodel::plot_coef_crosspred(lag_den$crosspreds[["humidity_z"]], type = "overall", exp = TRUE)
+```
+
+---
+
+### `run_multivariate_drop_one()`
+
+```r
+run_multivariate_drop_one(
+  df_eval,
+  outcome_col,
+  family,
+  candidate_covs,
+  offset_col = "population",
+  vif_threshold = 10,
+  waic_improve_tol = 1.0,
+  max_rounds = 15L,
+  nthreads = 4
+)
+```
+
+- **Purpose:** Pre-screens `candidate_covs` via `prune_by_vif()`, fits the full multivariate model (no RE), and executes iterative **backward drop-one (`drop1`)** selection: in each round, every predictor is dropped individually and evaluated by ΔDIC and ΔWAIC until dropping any remaining covariate worsens WAIC by more than `waic_improve_tol`.
+- **Called in:** `scripts/run_steps_06_09.R` (displayed in Ch. 9 and passed to Ch. 10).
+- **Arguments:**
+
+| Argument | Default | Type | Description |
+|---|---|---|---|
+| `df_eval` | *(required)* | `data.frame` | Complete-case evaluation panel (`lag_obj$df_eval`). |
+| `candidate_covs` | *(required)* | character vector | Combined covariates advancing from Steps 7 & 8. |
+| `vif_threshold` | `10` | numeric | Pre-fitting VIF cutoff. |
+| `waic_improve_tol` | `1.0` | numeric | Parsimony tolerance: a covariate is dropped if its removal lowers WAIC or increases WAIC by $\le$ `waic_improve_tol`. |
+| `max_rounds` | `15L` | integer | Maximum backward elimination iterations. |
+| `outcome_col`, `family`, `offset_col`, `nthreads` | see above | — | Standard INLA modeling parameters. |
+
+- **Returns:** A `list` containing `vif_screening`, `initial_full_covs`, `selected_covs`, `round_1_gof`, `final_drop1_gof`, `round_history`, `drop_log`, `fit_summary`, `summary_gof`, and `final_irr`.
+- **Usage Pattern:**
+
+```r
+mv_den <- run_multivariate_drop_one(
+  lag_obj$df_eval, "dengue_cases",
+  family = "nbinomial",
+  candidate_covs = den_pool
+)
+mv_den$selected_covs
+```
+
+---
+
+## Module 6: `R/05_ikn_and_predict_helpers.R`
+
+Integrates the optimal spatio-temporal RE with selected covariates (Ch. 10), evaluates the IKN policy hypothesis with Posterior Predictive Checks, and executes out-of-sample Rolling-Origin Temporal Cross-Validation with CRPS scoring (Ch. 11).
+
+### `combine_re_and_covariates()`
+
+```r
+combine_re_and_covariates(
+  df_eval,
+  outcome_col,
+  family,
+  best_re_term,
+  full_covs,
+  parsim_covs,
+  offset_col = "population",
+  nthreads = 4
+)
+```
+
+- **Purpose:** Benchmarks `C0_Null`, `C1_FixedOnly`, `C2_RE_Only`, `C3_RE + Full_Covariates`, and `C4_RE + Parsimonious_Covariates`, then runs a drop-one diagnostic with RE active to detect spatial/temporal confounding (fitting `C5_RE + Refined_Covariates` if dropping any covariate improves WAIC by $> 1$ in the presence of RE).
+- **Called in:** `scripts/run_steps_10_11.R` (displayed in Ch. 10 and passed to Ch. 11).
+- **Arguments:**
+
+| Argument | Default | Type | Description |
+|---|---|---|---|
+| `df_eval` | *(required)* | `data.frame` | Complete-case evaluation panel. |
+| `best_re_term` | *(required)* | character | Winning separable spatio-temporal RE formula from Step 5. |
+| `full_covs` | *(required)* | character vector | Step 9 full covariate set (`initial_full_covs`). |
+| `parsim_covs` | *(required)* | character vector | Step 9 parsimonious covariate set (`selected_covs`). |
+| `outcome_col`, `family`, `offset_col`, `nthreads` | see above | — | Standard INLA modeling parameters. |
+
+- **Returns:** A `list` containing `ghr_models`, `label_map`, `gof`, `drop_with_re_gof`, `best_label`, `best_model_id`, `best_covs`, `best_re_term`, and `best_irr`.
+- **Usage Pattern:**
+
+```r
+comb_mal <- combine_re_and_covariates(
+  df_eval = lag_obj$df_eval, outcome_col = "malaria_cases",
+  family = step02_lik$malaria$best_family,
+  best_re_term = step05_st$malaria$best_separable_term,
+  full_covs = step09_mv$malaria$initial_full_covs,
+  parsim_covs = step09_mv$malaria$selected_covs
+)
+```
+
+---
+
+### `simulate_inla_ppd_counts()`
+
+```r
+simulate_inla_ppd_counts(fit, obs_idx, family, n_sim = 400L, nthreads = 4)
+```
+
+- **Purpose:** Draws posterior predictive count replicates directly from `INLA::inla.posterior.sample()` across all 6 count likelihoods (`poisson`, `nbinomial`, `zeroinflatedpoisson0/1`, `zeroinflatednbinomial0/1`, including inverse-CDF zero-truncated NB sampling for hurdle NB0).
+- **Called in:** Internally inside `evaluate_ikn_hypothesis()` and `run_rolling_origin_cv()` (`R/05_ikn_and_predict_helpers.R`, Ch. 11).
+- **Arguments:**
+
+| Argument | Default | Type | Description |
+|---|---|---|---|
+| `fit` | *(required)* | `inla` object | INLA model fitted with `control.compute = list(config = TRUE)`. |
+| `obs_idx` | *(required)* | integer vector | Row indices (`1..nrow(data)`) to simulate. |
+| `family` | *(required)* | character | Model likelihood family string. |
+| `n_sim` | `400L` | integer | Number of posterior predictive draws per observation. |
+| `nthreads` | `4` | integer | Number of CPU threads for INLA. |
+
+- **Returns:** Numeric matrix of dimension `length(obs_idx) × n_sim` containing simulated case counts.
+- **Usage Pattern:**
+
+```r
+y_sim <- simulate_inla_ppd_counts(inla_fit, obs_idx = 1:120, family = "zeroinflatednbinomial0", n_sim = 500L)
+```
+
+---
+
+### `evaluate_ikn_hypothesis()`
+
+```r
+evaluate_ikn_hypothesis(
+  df_eval,
+  outcome_col,
+  family,
+  best_re_term,
+  selected_covs,
+  offset_col = "population",
+  n_ppd = 500L,
+  nthreads = 4
+)
+```
+
+- **Purpose:** Compares 5 nested IKN specifications (`IKN0_Without_IKN`, `IKN1_Post2022_Only`, `IKN2_Additive`, `IKN3_DiD`, `IKN4_DiD_Mediation`) via `GHRmodel::fit_models()`, extracts DiD IRR tables, and draws Posterior Predictive Distributions (via `GHRmodel::sample_ppd()` for `poisson`/`nbinomial` or `simulate_inla_ppd_counts()` for zero-inflated/hurdle families) along with in-sample CRPS.
+- **Called in:** `scripts/run_steps_10_11.R` (displayed in Ch. 11 `11_ikn_impact_and_validation.qmd`).
+- **Arguments:**
+
+| Argument | Default | Type | Description |
+|---|---|---|---|
+| `df_eval`, `outcome_col`, `family`, `best_re_term`, `offset_col`, `nthreads` | see above | — | Standard Step 10 modeling parameters. |
+| `selected_covs` | *(required)* | character vector | Winning covariate set from Step 10 (`step10_comb[[nm]]$best_covs`). |
+| `n_ppd` | `500L` | integer | Number of Posterior Predictive Distribution draws for `plot_ppd()` and CRPS. |
+
+- **Returns:** A `list` containing `ikn_specs`, `formulas_chr`, `ghr_models`, `label_map`, `gof`, `mid_no_ikn`, `mid_did`, `mid_best`, `irr_no_ikn`, `irr_did`, `irr_best`, `ppd_no_ikn`, and `ppd_did`.
+- **Usage Pattern:**
+
+```r
+ikn_den <- evaluate_ikn_hypothesis(
+  df_eval = lag_obj$df_eval, outcome_col = "dengue_cases",
+  family = "nbinomial",
+  best_re_term = step10_comb$dengue$best_re_term,
+  selected_covs = step10_comb$dengue$best_covs
+)
+GHRmodel::plot_ppd(ikn_den$ppd_did)
+```
+
+---
+
+### `calc_crps_sample()`
+
+```r
+calc_crps_sample(y_obs, y_sim)
+```
+
+- **Purpose:** Computes the exact empirical Continuous Ranked Probability Score (CRPS) for a single observation against a vector of posterior predictive draws in $O(S \log S)$ time via order statistics (lower is better).
+- **Called in:** Internally inside `evaluate_ikn_hypothesis()` and `run_rolling_origin_cv()` (`R/05_ikn_and_predict_helpers.R`, Ch. 11).
+- **Arguments:**
+
+| Argument | Default | Type | Description |
+|---|---|---|---|
+| `y_obs` | *(required)* | numeric scalar | Observed case count. |
+| `y_sim` | *(required)* | numeric vector | Vector of posterior predictive count draws. |
+
+- **Returns:** Scalar numeric CRPS value (or `NA_real_` if inputs are invalid).
+- **Usage Pattern:**
+
+```r
+crps_i <- calc_crps_sample(y_obs = 42, y_sim = rnbinom(500, size = 3, mu = 38))
+```
+
+---
+
+### `run_rolling_origin_cv()`
+
+```r
+run_rolling_origin_cv(
+  df_eval,
+  outcome_col,
+  family,
+  formula_str,
+  model_name = "Model",
+  test_years = c(2022L, 2023L, 2024L),
+  offset_col = "population",
+  n_sim = 400L,
+  nthreads = 4
+)
+```
+
+- **Purpose:** Performs expanding-window rolling-origin temporal cross-validation: for each test year `ty`, restricts the panel to `year <= ty`, masks `outcome_col` to `NA` for `year == ty`, refits INLA, and draws posterior predictive count samples to compute out-of-sample **MAE, RMSE, CRPS, 95% prediction interval coverage (`cov95_pct`), and bias**. For post-2022 IKN DiD models, pass `test_years = c(2023L, 2024L)` so post-IKN parameters are identifiable in every training fold.
+- **Called in:** `scripts/run_steps_10_11.R` (displayed in Ch. 11 `11_ikn_impact_and_validation.qmd`).
+- **Arguments:**
+
+| Argument | Default | Type | Description |
+|---|---|---|---|
+| `df_eval` | *(required)* | `data.frame` | Complete-case evaluation panel. |
+| `outcome_col`, `family`, `offset_col`, `nthreads` | see above | — | Standard INLA modeling parameters. |
+| `formula_str` | *(required)* | character | Complete INLA model formula string (e.g., `step11_ikn$dengue$formulas_chr[["IKN3_DiD (is_ikn * is_post)"]]`). |
+| `model_name` | `"Model"` | character | Label attached to CV tables and forecast plots (e.g., `"Without IKN"`, `"With IKN (DiD)"`). |
+| `test_years` | `c(2022L, 2023L, 2024L)` | integer vector | Out-of-sample test years (use `c(2023L, 2024L)` when evaluating post-2022 DiD specifications). |
+| `n_sim` | `400L` | integer | Number of posterior predictive draws per test observation. |
+
+- **Returns:** A `list` containing `overall` (pooled metrics across test years), `by_fold` (metrics per test year), and `predictions` (monthly forecast table with `pred_mean`, `pred_median`, `pred_lci`, `pred_uci`, and `crps`).
+- **Usage Pattern:**
+
+```r
+cv_did <- run_rolling_origin_cv(
+  df_eval = lag_obj$df_eval,
+  outcome_col = "dengue_cases",
+  family = "nbinomial",
+  formula_str = step11_ikn$dengue$formulas_chr[["IKN3_DiD (is_ikn * is_post)"]],
+  model_name = "With IKN (DiD)",
+  test_years = c(2023L, 2024L),
+  n_sim = 400L
+)
+cv_did$overall
+```

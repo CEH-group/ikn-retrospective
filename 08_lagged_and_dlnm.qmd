@@ -1,0 +1,186 @@
+# Lagged Climate Covariates (Lags 1–6) & DLNM 
+
+This chapter gives dedicated treatment to delayed climatic effects (**without random effects**) through three complementary `GHRmodel` workflows:
+
+1. **Single-Lag Screening (Lags 0–6 Months):** Uses `GHRmodel::lag_cov()` to construct district-grouped lags 1–6 for `precip`, `tmax`, `tmin`, `temp`, `humidity`, `ONI`, `DMI`, `PDSI`, `vpd`, `lst_day`, `lst_night`, and `ndvi`.
+2. **Multi-Lag Combinations Across Orthogonal Climate Axes:** Evaluates 2-way, 3-way, and full combinations of the top lag per independent climatic axis (precipitation, thermal, humidity, ENSO/IOD teleconnections, and drought/vegetation).
+3. **Distributed Lag Non-Linear Models (DLNM):** Uses `GHRmodel::crossbasis_inla()` (*natural cubic splines* `df = 2` on both exposure and lag 0–6 dimensions), `fit_models(..., control_compute = list(vcov = TRUE))`, `crosspred_inla()`, and `plot_coef_crosspred()` to visualize exposure–lag response surfaces and overall cumulative Relative Risk curves.
+
+> **Common Evaluation Sample Window:** Because a 6-month lag introduces `NA` entries in the first 6 months of 2015, all models in this chapter (single-lag 0–6, multi-lag combinations, and DLNMs) are evaluated on the identical complete-case window (**July 2015 – December 2024**, $n = 1,140$ observations) so that **DIC** and **WAIC** comparisons remain strictly valid.
+
+```{r setup-ch8}
+source("R/00_setup_and_prep.R")
+source("R/02_inla_gof_helpers.R")
+source("R/04_cov_lag_dlnm_helpers.R")
+
+step08_lag <- readRDS("outputs/data/step08_lag_dlnm.rds")
+```
+
+## Summary comparison: single-lag vs. multi-lag vs. DLNM
+
+::: {.panel-tabset}
+
+### Malaria
+
+```{r tbl-lag-comp-mal}
+fmt_tbl(
+  step08_lag$malaria$summary_compare,
+  caption = "Best Model Comparison Across Lag Approaches (Single-Lag, Multi-Lag, DLNM) — Malaria (No RE)",
+  digits = 2
+)
+```
+
+### Dengue
+
+```{r tbl-lag-comp-den}
+fmt_tbl(
+  step08_lag$dengue$summary_compare,
+  caption = "Best Model Comparison Across Lag Approaches (Single-Lag, Multi-Lag, DLNM) — Dengue (No RE)",
+  digits = 2
+)
+```
+
+:::
+
+## A. Single-lag screening (lags 0–6 months)
+
+::: {.panel-tabset}
+
+### Malaria - ΔWAIC Heatmap (Variable × Lag)
+
+```{r fig-lag-heat-mal, fig.height=6}
+s_mal <- step08_lag$malaria$single_gof |> dplyr::filter(term != "Null (Intercept)")
+ggplot2::ggplot(s_mal, ggplot2::aes(x = factor(lag), y = stats::reorder(base_var, -waic_vs_first, FUN = min), fill = waic_vs_first)) +
+  ggplot2::geom_tile(color = "white", linewidth = 0.6) +
+  ggplot2::geom_text(ggplot2::aes(label = sprintf("%.1f", waic_vs_first)), size = 3) +
+  ggplot2::scale_fill_gradient2(low = "#1a365d", mid = "#f7fafc", high = "#c53030", midpoint = 0, name = "ΔWAIC vs. Null") +
+  ggplot2::labs(
+    title = "Malaria — ΔWAIC Profile Across Climate Covariates and Lags (0–6 Months, No RE)",
+    subtitle = "More negative values (dark blue) denote larger fit improvements over the Null model",
+    x = "Lag (Months)", y = "Standardized Climate Covariate (_z)"
+  ) +
+  theme_kaltim()
+```
+
+### Malaria - Optimal Lag per Variable
+
+```{r tbl-best-lag-mal}
+fmt_tbl(step08_lag$malaria$best_lag_per_var, caption = "Optimal Lag per Climate Variable — Malaria", digits = 2)
+```
+
+### Dengue - ΔWAIC Heatmap (Variable × Lag)
+
+```{r fig-lag-heat-den, fig.height=6}
+s_den <- step08_lag$dengue$single_gof |> dplyr::filter(term != "Null (Intercept)")
+ggplot2::ggplot(s_den, ggplot2::aes(x = factor(lag), y = stats::reorder(base_var, -waic_vs_first, FUN = min), fill = waic_vs_first)) +
+  ggplot2::geom_tile(color = "white", linewidth = 0.6) +
+  ggplot2::geom_text(ggplot2::aes(label = sprintf("%.1f", waic_vs_first)), size = 3) +
+  ggplot2::scale_fill_gradient2(low = "#1a365d", mid = "#f7fafc", high = "#c53030", midpoint = 0, name = "ΔWAIC vs. Null") +
+  ggplot2::labs(
+    title = "Dengue — ΔWAIC Profile Across Climate Covariates and Lags (0–6 Months, No RE)",
+    subtitle = "More negative values (dark blue) denote larger fit improvements over the Null model",
+    x = "Lag (Months)", y = "Standardized Climate Covariate (_z)"
+  ) +
+  theme_kaltim()
+```
+
+### Dengue - Optimal Lag per Variable
+
+```{r tbl-best-lag-den}
+fmt_tbl(step08_lag$dengue$best_lag_per_var, caption = "Optimal Lag per Climate Variable — Dengue", digits = 2)
+```
+
+:::
+
+## B. Multi-lag combinations across climate axes
+
+::: {.panel-tabset}
+
+### Malaria - Top 12 Multi-Lag Combinations
+
+```{r tbl-multilag-mal}
+fmt_tbl(
+  head(step08_lag$malaria$multi_gof |> dplyr::select(model_id, model_label, dic, delta_dic, waic, delta_waic, lms, r2dev), 12),
+  caption = "Top Multi-Lag Combinations Across Climate Axes — Malaria (No RE)",
+  digits = 2
+)
+```
+
+### Dengue - Top 12 Multi-Lag Combinations
+
+```{r tbl-multilag-den}
+fmt_tbl(
+  head(step08_lag$dengue$multi_gof |> dplyr::select(model_id, model_label, dic, delta_dic, waic, delta_waic, lms, r2dev), 12),
+  caption = "Top Multi-Lag Combinations Across Climate Axes — Dengue (No RE)",
+  digits = 2
+)
+```
+
+:::
+
+## C. DLNM Evaluation (`GHRmodel::crossbasis_inla` & `crosspred_inla`)
+
+::: {.panel-tabset}
+
+### Malaria - DLNM GoF table
+
+```{r tbl-dlnm-mal}
+fmt_tbl(
+  step08_lag$malaria$dlnm_gof |> dplyr::select(model_id, model_label, dic, delta_dic, waic, delta_waic, lms, r2dev),
+  caption = "Comparison of DLNM Cross-Basis Models (Lags 0–6 Months, No RE) — Malaria",
+  digits = 2
+)
+```
+
+### Malaria - DLNM surfaces & cumulative curves (`tmax` & `precip`)
+
+```{r fig-dlnm-mal, fig.height=7}
+cp_m_t <- step08_lag$malaria$crosspreds[["tmax_z"]]
+cp_m_p <- step08_lag$malaria$crosspreds[["precip_z"]]
+
+plots_m <- list()
+if (!is.null(cp_m_t)) {
+  plots_m[[1]] <- GHRmodel::plot_coef_crosspred(cp_m_t, type = "heatmap", exp = TRUE, title = "Malaria — DLNM Heatmap: Tmax (z)")
+  plots_m[[2]] <- GHRmodel::plot_coef_crosspred(cp_m_t, type = "overall", exp = TRUE, title = "Malaria — Overall Cumulative RR: Tmax (z)")
+}
+if (!is.null(cp_m_p)) {
+  plots_m[[3]] <- GHRmodel::plot_coef_crosspred(cp_m_p, type = "heatmap", exp = TRUE, title = "Malaria — DLNM Heatmap: Precip (z)")
+  plots_m[[4]] <- GHRmodel::plot_coef_crosspred(cp_m_p, type = "overall", exp = TRUE, title = "Malaria — Overall Cumulative RR: Precip (z)")
+}
+if (length(plots_m) == 4) (plots_m[[1]] + plots_m[[2]]) / (plots_m[[3]] + plots_m[[4]])
+```
+
+### Dengue - DLNM GoF table
+
+```{r tbl-dlnm-den}
+fmt_tbl(
+  step08_lag$dengue$dlnm_gof |> dplyr::select(model_id, model_label, dic, delta_dic, waic, delta_waic, lms, r2dev),
+  caption = "Comparison of DLNM Cross-Basis Models (Lags 0–6 Months, No RE) — Dengue",
+  digits = 2
+)
+```
+
+### Dengue - DLNM surfaces & cumulative curves (`humidity` & `precip`)
+
+```{r fig-dlnm-den, fig.height=7}
+cp_d_h <- step08_lag$dengue$crosspreds[["humidity_z"]]
+cp_d_p <- step08_lag$dengue$crosspreds[["precip_z"]]
+
+plots_d <- list()
+if (!is.null(cp_d_h)) {
+  plots_d[[1]] <- GHRmodel::plot_coef_crosspred(cp_d_h, type = "heatmap", exp = TRUE, title = "Dengue — DLNM Heatmap: Humidity (z)")
+  plots_d[[2]] <- GHRmodel::plot_coef_crosspred(cp_d_h, type = "overall", exp = TRUE, title = "Dengue — Overall Cumulative RR: Humidity (z)")
+}
+if (!is.null(cp_d_p)) {
+  plots_d[[3]] <- GHRmodel::plot_coef_crosspred(cp_d_p, type = "heatmap", exp = TRUE, title = "Dengue — DLNM Heatmap: Precip (z)")
+  plots_d[[4]] <- GHRmodel::plot_coef_crosspred(cp_d_p, type = "overall", exp = TRUE, title = "Dengue — Overall Cumulative RR: Precip (z)")
+}
+if (length(plots_d) == 4) (plots_d[[1]] + plots_d[[2]]) / (plots_d[[3]] + plots_d[[4]])
+```
+
+:::
+
+## Summary 
+
+The top lagged climate representatives per independent axis (improving WAIC over Null) advance to multivariate testing in Chapter [Multivarate Selection](09_multivariate_selection.qmd) alongside the top non-climatic covariates from Chapter [Univariate Screening](07_univariate_screening.qmd), while the DLNM response surfaces highlight notable non-linear exposure–lag structures (especially `humidity_z` for Dengue).
+

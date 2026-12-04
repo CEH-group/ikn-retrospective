@@ -1,0 +1,874 @@
+---
+title: "Satellite-derived data collection"
+subtitle: "JavaScript export scripts, one per source"
+---
+
+This chapter documents the **Google Earth Engine (GEE)** scripts used to
+export each satellite-derived covariate. Scripts are reproduced as-is as a
+reproducible archive, they are not executed by Quarto (they are not R and
+require GEE Code Editor authentication).
+
+## Common skeleton
+
+Every script shares the same pattern:
+
+1. **ROI (region of interest)** — a `FeatureCollection` of East Kalimantan
+   district/city boundaries (Kemendagri 2024):
+   `projects/ee-alfanugraha/assets/kaltim_kemendagri_2024`.
+2. **Time range** — typically 2015-01-01 to 2025-12-31 (or 2026-01-01 for
+   end-exclusive filters).
+3. **2×2 tile grid** — the Kaltim bounding box is split at `116.45°E` ×
+   `0.08°N`:
+   - **NW**: `113.84°E, 0.08°N` → `116.45°E, 2.57°N`
+   - **NE**: `116.45°E, 0.08°N` → `119.06°E, 2.57°N`
+   - **SW**: `113.84°E, −2.41°S` → `116.45°E, 0.08°N`
+   - **SE**: `116.45°E, −2.41°S` → `119.06°E, 0.08°N`
+4. **Export to Google Drive** — `Export.image.toDrive(...)` with
+   `crs: 'EPSG:4326'`, `maxPixels: 1e13`, `toFloat()` for continuous
+   variables and integer class codes for LULC.
+
+Why tile: a 30 m export over all of Kaltim (~5° × 5°) exceeds the Earth
+Engine payload limit (~4 GB for a 3-band raster); four quadrants keep each
+task below the limit.
+
+## 1. CHIRPS — monthly precipitation
+
+- **Source**: `UCSB-CHG/CHIRPS/DAILY`, band `precipitation`
+- **Native resolution**: 0.05° (~5.5 km), daily
+- **Aggregation**: daily sums → monthly total (`.sum()`)
+- **Period**: Jan 2015 – Dec 2025 (132 months)
+- **Tiles**: 4 → total **480** tiles (120 months × 4; 2025 not in panel)
+- **Output**: 1 band per month, `float32`, mm/month
+- **Panel variable**: `precip_mean`
+
+```js
+// ── 1. ROI & date range ────────────────────────────────────────────────────
+var kaltim = ee.FeatureCollection("projects/ee-alfanugraha/assets/kaltim_kemendagri_2024");
+var start  = ee.Date('2015-01-01');
+var end    = ee.Date('2025-12-31');
+
+// ── 2. Month sequence (0 = Jan 2015 … 131 = Dec 2025) ─────────────────────
+var months = ee.List.sequence(0, end.difference(start, 'month').ceil().subtract(1));
+
+// ── 3. CHIRPS collection ───────────────────────────────────────────────────
+var chirps = ee.ImageCollection('UCSB-CHG/CHIRPS/DAILY')
+  .filterDate(start, end)
+  .filterBounds(kaltim)
+  .select('precipitation');
+
+// ── 4. 2×2 tile grid (validated bounds for Kaltim) ────────────────────────
+var lonMin = 113.84, lonMax = 119.06;
+var latMin =  -2.41, latMax =   2.57;
+var lonMid = (lonMin + lonMax) / 2;   // ≈ 116.45
+var latMid = (latMin + latMax) / 2;   // ≈   0.08
+
+var tiles = [
+  {name: 'NW', geom: ee.Geometry.Rectangle([lonMin, latMid, lonMid, latMax])},
+  {name: 'NE', geom: ee.Geometry.Rectangle([lonMid, latMid, lonMax, latMax])},
+  {name: 'SW', geom: ee.Geometry.Rectangle([lonMin, latMin, lonMid, latMid])},
+  {name: 'SE', geom: ee.Geometry.Rectangle([lonMid, latMin, lonMax, latMid])}
+];
+
+// ── 5. Monthly precipitation sums ─────────────────────────────────────────
+var monthlyPrecip = ee.ImageCollection(
+  months.map(function(m) {
+    var startDate = start.advance(m, 'month');
+    var endDate   = startDate.advance(1, 'month');
+    var monthName = startDate.format('YYYY_MM');
+    var monthSum  = chirps.filterDate(startDate, endDate).sum()
+      .rename(ee.String('Precip_').cat(monthName));
+    return monthSum.set('month', monthName);
+  })
+);
+
+// ── 6. Verify month count before exporting ────────────────────────────────
+print('Total months:', monthlyPrecip.size());   // should be 132
+
+// ── 7. Export: nested loop — tile (outer) × month (inner) ─────────────────
+var monthNames = monthlyPrecip.aggregate_array('month').getInfo();
+
+tiles.forEach(function(tile) {
+  monthNames.forEach(function(n) {
+    var img = monthlyPrecip.filter(ee.Filter.eq('month', n)).first();
+    Export.image.toDrive({
+      image:           img.toFloat(),
+      description:     'CHIRPS_Precip_' + tile.name + '_' + n,
+      folder:          'CHIRPS_Kaltim',
+      fileNamePrefix:  'Precip_' + tile.name + '_' + n,
+      region:          tile.geom,
+      scale:           5566,                // native CHIRPS (~0.05°)
+      crs:             'EPSG:4326',
+      maxPixels:       1e13
+    });
+  });
+});
+```
+
+## 2. ERA5-Land — temperature, dew point, relative humidity (monthly)
+
+- **Source**: `ECMWF/ERA5_LAND/HOURLY`, bands `temperature_2m`,
+  `dewpoint_temperature_2m`
+- **Native resolution**: ~0.1° (~11 km), hourly
+- **Aggregation**: `.mean()` per month; temperatures converted K → °C; RH from
+  the August–Roche–Magnus approximation
+- **Period**: Jan 2015 – Dec 2025
+- **Tiles**: 4 × 120 months = **480 tiles**, each file has 3 bands
+  (`temperature_celsius`, `dewpoint_celsius`, `relative_humidity`)
+- **Output**: 120 × 3 = **360** single-variable maps after splitting the bands
+- **Panel variables**: `temp_celsius_mean`, `dewpoint_celsius_mean`,
+  `relative_humidity_mean`
+
+```js
+var kaltim     = ee.FeatureCollection("projects/ee-alfanugraha/assets/kaltim_kemendagri_2024");
+var era5_colls = ee.ImageCollection("ECMWF/ERA5_LAND/HOURLY");
+
+var start  = ee.Date('2015-01-01');
+var end    = ee.Date('2026-01-01');
+var months = ee.List.sequence(0, end.difference(start, 'month').ceil().subtract(1));
+
+var era5 = era5_colls
+  .filterBounds(kaltim)
+  .filterDate(start, end)
+  .select(['temperature_2m', 'dewpoint_temperature_2m']);
+
+// 2×2 tile grid (identical bounds across datasets)
+var lonMin = 113.84, lonMax = 119.06;
+var latMin =  -2.41, latMax =   2.57;
+var lonMid = (lonMin + lonMax) / 2;
+var latMid = (latMin + latMax) / 2;
+
+var tiles = [
+  {name: 'NW', geom: ee.Geometry.Rectangle([lonMin, latMid, lonMid, latMax])},
+  {name: 'NE', geom: ee.Geometry.Rectangle([lonMid, latMid, lonMax, latMax])},
+  {name: 'SW', geom: ee.Geometry.Rectangle([lonMin, latMin, lonMid, latMid])},
+  {name: 'SE', geom: ee.Geometry.Rectangle([lonMid, latMin, lonMax, latMid])}
+];
+
+var monthlyAtmospheric = ee.ImageCollection.fromImages(
+  months.map(function(m) {
+    var startDate  = start.advance(m, 'month');
+    var endDate    = startDate.advance(1, 'month');
+    var monthName  = startDate.format('YYYY_MM');
+
+    var monthMean     = era5.filterDate(startDate, endDate).mean();
+    var meanTempC     = monthMean.select('temperature_2m')
+                          .subtract(273.15).rename('temperature_celsius');
+    var meanDewpointC = monthMean.select('dewpoint_temperature_2m')
+                          .subtract(273.15).rename('dewpoint_celsius');
+
+    // August–Roche–Magnus approximation
+    // RH = 100 × exp(17.625·Td / (243.04+Td)) / exp(17.625·T / (243.04+T))
+    var relativeHumidity = monthMean.expression(
+      '100 * (exp((17.625 * Td) / (243.04 + Td)) / exp((17.625 * T) / (243.04 + T)))',
+      {'T': meanTempC, 'Td': meanDewpointC}
+    ).rename('relative_humidity');
+
+    return meanTempC
+      .addBands(meanDewpointC)
+      .addBands(relativeHumidity)
+      .set('month', monthName)
+      .set('system:time_start', startDate.millis());
+  })
+);
+
+var monthNames = months.map(function(m) {
+  return start.advance(m, 'month').format('YYYY_MM');
+});
+
+monthNames.evaluate(function(names) {
+  tiles.forEach(function(tile){
+    names.forEach(function(name) {
+      var imageToExport = monthlyAtmospheric.filter(ee.Filter.eq('month', name)).first();
+      Export.image.toDrive({
+        image:          imageToExport.toFloat().clip(kaltim),
+        description:    'ERA5_AtmVars_' + tile.name + '_' + name,
+        folder:         'satellite_data',
+        fileNamePrefix: 'ERA5_AtmVars_' + tile.name + '_' + name,
+        region:         tile.geom,
+        crs:            'EPSG:4326',
+        scale:          11132,       // ~10 km (native ~9-11 km)
+        maxPixels:      1e13
+      });
+    });
+  });
+});
+```
+
+## 3. MODIS MOD11A2 — land-surface temperature (day & night)
+
+- **Source**: `MODIS/061/MOD11A2`, bands `LST_Day_1km`, `LST_Night_1km`
+- **Native resolution**: 1 km, 8-day composite
+- **Aggregation**: `.mean()` per month; scale factor 0.02 and K → °C
+- **Period**: 2015 – 2025 (132 months)
+- **Tiles**: 4 × 120 months × 2 bands = **960 tiles**
+- **Output**: 240 monthly maps (120 per band)
+- **Panel variables**: `lst_day_mean`, `lst_night_mean`, derived `lst_dtr`
+  (*diurnal temperature range* = day − night, computed in R)
+
+```js
+var kaltim    = ee.FeatureCollection("projects/ee-alfanugraha/assets/kaltim_kemendagri_2024");
+var startYear = 2015;
+var endYear   = 2025;
+
+// ── 1. Load & convert MODIS LST ──────────────────────────────────────────────
+var modisLST = ee.ImageCollection('MODIS/061/MOD11A2')
+  .filterBounds(kaltim)
+  .filterDate(
+    ee.Date.fromYMD(startYear, 1, 1),
+    ee.Date.fromYMD(endYear + 1, 1, 1)
+  )
+  .select(['LST_Day_1km', 'LST_Night_1km']);
+
+var modisLST_cels = modisLST.map(function(img) {
+  var day   = img.select('LST_Day_1km').multiply(0.02).subtract(273.15);
+  var night = img.select('LST_Night_1km').multiply(0.02).subtract(273.15);
+  return day.rename('LST_Day_1km')
+            .addBands(night.rename('LST_Night_1km'))
+            .copyProperties(img, ['system:time_start']);
+});
+
+// ── 2. Build monthly mean ImageCollection ────────────────────────────────────
+var years  = ee.List.sequence(startYear, endYear);
+var months = ee.List.sequence(1, 12);
+
+var monthlyLST = ee.ImageCollection(
+  years.map(function(y) {
+    return months.map(function(m) {
+      var startDate = ee.Date.fromYMD(y, m, 1);
+      var endDate   = startDate.advance(1, 'month');
+      return modisLST_cels
+        .filterDate(startDate, endDate)
+        .mean()
+        .set('year',  y)
+        .set('month', m)
+        .set('system:index',
+             ee.Number(y).format('%04d').cat('_').cat(ee.Number(m).format('%02d'))
+        );
+    });
+  }).flatten()
+);
+
+// ── 3. 2×2 tile grid ─────────────────────────────────────────────────────────
+var tiles = [
+  {name: 'NW', geom: ee.Geometry.Rectangle([113.84,  0.08, 116.45,  2.57])},
+  {name: 'NE', geom: ee.Geometry.Rectangle([116.45,  0.08, 119.06,  2.57])},
+  {name: 'SW', geom: ee.Geometry.Rectangle([113.84, -2.41, 116.45,  0.08])},
+  {name: 'SE', geom: ee.Geometry.Rectangle([116.45, -2.41, 119.06,  0.08])}
+];
+
+// ── 4. Export — 11 yr × 12 mo × 2 bands × 4 tiles = 1,056 tasks ─────────────
+for (var y = startYear; y <= endYear; y++) {
+  for (var m = 1; m <= 12; m++) {
+    var mm    = (m < 10 ? '0' + m : '' + m);
+    var image = monthlyLST
+      .filter(ee.Filter.and(ee.Filter.eq('year', y), ee.Filter.eq('month', m)))
+      .first().clip(kaltim);
+
+    for (var t = 0; t < tiles.length; t++) {
+      var tile    = tiles[t];
+      var tileImg = image.clip(tile.geom);
+
+      Export.image.toDrive({
+        image:       tileImg.select('LST_Day_1km'),
+        description: 'kaltim_LST_Day_'   + y + '_' + mm + '_' + tile.name,
+        folder:      'kaltim_LST_Monthly',
+        scale: 1000, region: tile.geom, maxPixels: 1e13
+      });
+      Export.image.toDrive({
+        image:       tileImg.select('LST_Night_1km'),
+        description: 'kaltim_LST_Night_' + y + '_' + mm + '_' + tile.name,
+        folder:      'kaltim_LST_Monthly',
+        scale: 1000, region: tile.geom, maxPixels: 1e13
+      });
+    }
+  }
+}
+```
+
+## 4. MODIS MOD13A2 — vegetation NDVI & EVI (monthly)
+
+- **Source**: `MODIS/061/MOD13A2`, bands `NDVI`, `EVI`
+- **Native resolution**: 1 km, 16-day composite
+- **QA masking**: `SummaryQA ≤ 1` (0 = good, 1 = marginal); scale factor 0.0001
+- **Aggregation**: `.mean()` per calendar month
+- **Period**: 2015 – 2025
+- **Tiles**: 4 × 120 months × 2 bands = **960 tiles**
+- **Output**: 240 maps (120 per index)
+- **Panel variables**: `ndvi_mean`, `evi_mean`
+
+```js
+// ── 0. Study area ──────────────────────────────────────────────────────────────
+var kaltim = ee.FeatureCollection("projects/ee-alfanugraha/assets/kaltim_kemendagri_2024");
+
+// ── 1. Time range ──────────────────────────────────────────────────────────────
+var startYear = 2015;
+var endYear   = 2025;
+
+// ── 2. MODIS MOD13A2 with QA masking ──────────────────────────────────────────
+var modisVeg = ee.ImageCollection('MODIS/061/MOD13A2')
+  .filterBounds(kaltim)
+  .filterDate(ee.Date.fromYMD(startYear, 1, 1), ee.Date.fromYMD(endYear + 1, 1, 1))
+  .map(function(img) {
+    var qa   = img.select('SummaryQA');
+    var mask = qa.lte(1);
+    return img.select(['NDVI', 'EVI'])
+              .multiply(0.0001)
+              .updateMask(mask)
+              .copyProperties(img, ['system:time_start']);
+  });
+
+// ── 3. 2×2 tile grid ───────────────────────────────────────────────────────────
+var tiles = [
+  {name: 'NW', geom: ee.Geometry.Rectangle([113.84,  0.08, 116.45,  2.57])},
+  {name: 'NE', geom: ee.Geometry.Rectangle([116.45,  0.08, 119.06,  2.57])},
+  {name: 'SW', geom: ee.Geometry.Rectangle([113.84, -2.41, 116.45,  0.08])},
+  {name: 'SE', geom: ee.Geometry.Rectangle([116.45, -2.41, 119.06,  0.08])}
+];
+
+// ── 4. Monthly export loop ─────────────────────────────────────────────────────
+var totalMonths = (endYear - startYear + 1) * 12;
+for (var m = 0; m < totalMonths; m++) {
+  var yr    = startYear + Math.floor(m / 12);
+  var mo    = (m % 12) + 1;
+  var moStr = mo < 10 ? '0' + mo : String(mo);
+  var label = yr + '_' + moStr;
+
+  var startDate = ee.Date.fromYMD(yr, mo, 1);
+  var endDate   = startDate.advance(1, 'month');
+  var monthColl = modisVeg.filterDate(startDate, endDate);
+
+  // Guard: MOD13A2 is 16-day composite — some calendar months may have no scenes
+  if (monthColl.size().getInfo() === 0) {
+    print('No MODIS imagery for ' + label + ' — skipping');
+    continue;
+  }
+  var monthImg = monthColl.mean();
+
+  tiles.forEach(function(tile) {
+    var suffix = label + '_' + tile.name;
+    Export.image.toDrive({
+      image: monthImg.select('NDVI').clip(kaltim),
+      description: 'kaltim_NDVI_' + suffix, folder: 'satellite_data',
+      scale: 1000, crs: 'EPSG:4326', region: tile.geom, maxPixels: 1e13
+    });
+    Export.image.toDrive({
+      image: monthImg.select('EVI').clip(kaltim),
+      description: 'kaltim_EVI_' + suffix, folder: 'satellite_data',
+      scale: 1000, crs: 'EPSG:4326', region: tile.geom, maxPixels: 1e13
+    });
+  });
+}
+```
+
+## 5. Landsat 8 SR — NDWI & Tasseled Cap Wetness (annual, dry season)
+
+- **Source**: `LANDSAT/LC08/C02/T1_L2` (Collection 2 Surface Reflectance)
+- **Native resolution**: 30 m; annual composite
+- **Masking**: `QA_PIXEL` bit 3 (cloud shadow) and bit 5 (clouds); scale
+  0.0000275 + (−0.2)
+- **Indices**: NDWI = (Green − NIR) / (Green + NIR); TC
+  Brightness/Greenness/Wetness (Crist 1985 coefficients for Landsat SR)
+- **Period**: 2015 – 2025 (annual *median* composite; dry-season June–September
+  mentioned in MD)
+- **Tiles**: 4 × 2 main indices = **80 tiles** (NDWI and TCW that enter the panel)
+- **Panel variables**: `ndwi`, `tcw`
+
+```js
+var kaltim = ee.FeatureCollection("projects/ee-alfanugraha/assets/kaltim_kemendagri_2024");
+var startDate = '2015-01-01';
+var endDate   = '2026-01-01';
+
+// Tile grid
+var tiles = [
+  {name: 'NW', geom: ee.Geometry.Rectangle([113.84,  0.08, 116.45,  2.57])},
+  {name: 'NE', geom: ee.Geometry.Rectangle([116.45,  0.08, 119.06,  2.57])},
+  {name: 'SW', geom: ee.Geometry.Rectangle([113.84, -2.41, 116.45,  0.08])},
+  {name: 'SE', geom: ee.Geometry.Rectangle([116.45, -2.41, 119.06,  0.08])}
+];
+
+// Cloud masking (Collection 2 QA_PIXEL)
+function maskL8sr(image) {
+  var cloudShadowBitMask = (1 << 3);
+  var cloudsBitMask      = (1 << 5);
+  var qa = image.select('QA_PIXEL');
+  var mask = qa.bitwiseAnd(cloudShadowBitMask).eq(0)
+               .and(qa.bitwiseAnd(cloudsBitMask).eq(0));
+  return image.updateMask(mask);
+}
+
+var l8 = ee.ImageCollection('LANDSAT/LC08/C02/T1_L2')
+  .filterBounds(kaltim)
+  .filterDate(startDate, endDate)
+  .map(maskL8sr);
+
+var composite    = l8.median().clip(kaltim);
+var opticalBands = composite.select('SR_B.').multiply(0.0000275).add(-0.2);
+
+// NDWI = (Green − NIR) / (Green + NIR)
+var ndwi = opticalBands.normalizedDifference(['SR_B3', 'SR_B5']).rename('NDWI');
+
+// Tasseled Cap (Crist 1985 coefficients for Landsat SR)
+var tcCoefs = {
+  'BLUE':  opticalBands.select('SR_B2'),
+  'GREEN': opticalBands.select('SR_B3'),
+  'RED':   opticalBands.select('SR_B4'),
+  'NIR':   opticalBands.select('SR_B5'),
+  'SWIR1': opticalBands.select('SR_B6'),
+  'SWIR2': opticalBands.select('SR_B7')
+};
+var brightness = opticalBands.expression(
+  '(BLUE*0.3029)+(GREEN*0.2786)+(RED*0.4733)+(NIR*0.5599)+(SWIR1*0.508)+(SWIR2*0.1872)',
+  tcCoefs).rename('TC_Brightness');
+var greenness = opticalBands.expression(
+  '(BLUE*-0.2941)+(GREEN*-0.243)+(RED*-0.5424)+(NIR*0.7276)+(SWIR1*0.0713)+(SWIR2*-0.1608)',
+  tcCoefs).rename('TC_Greenness');
+var wetness = opticalBands.expression(
+  '(BLUE*0.1511)+(GREEN*0.1973)+(RED*0.3283)+(NIR*0.3407)+(SWIR1*-0.7117)+(SWIR2*-0.4559)',
+  tcCoefs).rename('TC_Wetness');
+
+var indicesImage = ndwi.addBands([brightness, greenness, wetness]);
+var bandNames = ['NDWI', 'TC_Brightness', 'TC_Greenness', 'TC_Wetness'];
+
+tiles.forEach(function(tile) {
+  bandNames.forEach(function(band) {
+    Export.image.toDrive({
+      image:          indicesImage.select(band).toFloat(),
+      description:    band + '_' + tile.name,
+      folder:         'satellite_data',
+      fileNamePrefix: band + '_' + tile.name,
+      region:         tile.geom,
+      scale:          30, crs: 'EPSG:4326', maxPixels: 1e13
+    });
+  });
+});
+```
+
+## 6. VIIRS DNB — night-time lights (annual)
+
+- **Source**: `NOAA/VIIRS/DNB/MONTHLY_V1/VCMSLCFG`, band `avg_rad`
+  (nW/cm²/sr)
+- **Native resolution**: ~463 m, monthly
+- **Aggregation**: `.median()` across months of each year → robust to gas
+  flares and fires
+- **Masking**: negative radiance (sensor noise) masked out
+- **Period**: 2015 – 2025 (11 years)
+- **Tiles**: 4 × 11 years = **44 tiles**
+- **Panel variables**: `ntl_rad` (district mean), `ntl_log1p` (transform)
+
+```js
+// ============================================================
+// Nighttime Light Intensity — VIIRS DNB Annual Composite
+// East Kalimantan | 2015–2025 | IKN development covariate
+// ============================================================
+
+var NTL_COL      = 'NOAA/VIIRS/DNB/MONTHLY_V1/VCMSLCFG';
+var NTL_BAND     = 'avg_rad';
+var SCALE        = 463;
+var CRS          = 'EPSG:4326';
+var DRIVE_FOLDER = 'Kaltim_NTL';
+var ASSET_PATH   = 'projects/ee-alfanugraha/assets/kaltim_kemendagri_2024';
+
+var kaltim = ee.FeatureCollection(ASSET_PATH);
+var aoi    = kaltim.geometry().bounds();
+
+var tileNames = ['NW', 'NE', 'SW', 'SE'];
+var tileGeoms = [
+  ee.Geometry.Rectangle([113.84,  0.08, 116.45,  2.57]),
+  ee.Geometry.Rectangle([116.45,  0.08, 119.06,  2.57]),
+  ee.Geometry.Rectangle([113.84, -2.41, 116.45,  0.08]),
+  ee.Geometry.Rectangle([116.45, -2.41, 119.06,  0.08])
+];
+
+// Annual median composite — robust to flares
+function makeAnnualNTL(year) {
+  var start = ee.Date.fromYMD(year, 1, 1);
+  var end   = ee.Date.fromYMD(year, 12, 31);
+
+  return ee.ImageCollection(NTL_COL)
+    .filterDate(start, end)
+    .select(NTL_BAND)
+    .map(function(img) {
+      return img.updateMask(img.gte(0));   // mask negative radiance
+    })
+    .median()
+    .rename('avg_rad')
+    .set('year', year);
+}
+
+// Export loop — 11 years × 4 tiles = 44 tasks
+for (var y = 2015; y <= 2025; y++) {
+  var img = makeAnnualNTL(y);
+  for (var t = 0; t < tileNames.length; t++) {
+    var tileName = tileNames[t];
+    var tileGeom = tileGeoms[t];
+    var desc     = 'NTL_Annual_' + y + '_' + tileName;
+
+    Export.image.toDrive({
+      image:          img.clip(tileGeom).toFloat(),
+      description:    desc,
+      folder:         DRIVE_FOLDER,
+      fileNamePrefix: desc,
+      region:         tileGeom,
+      scale:          SCALE,
+      crs:            CRS,
+      maxPixels:      1e13
+    });
+  }
+}
+```
+
+## 7. JRC TMF v1_2025 — tropical moist forest change
+
+- **Source**: `projects/JRC/TMF/v1_2025/*`
+  - `TransitionMap_Subtypes` (static, transition class)
+  - `DegradationYear` (static, year of degradation)
+  - `DeforestationYear` (static, year of deforestation)
+  - `AnnualChanges` (annual, bands `Dec2015` … `Dec2025`)
+- **Native resolution**: 30 m
+- **Annual Change classes**: 1 = *undisturbed TMF*, 2 = *degraded TMF*,
+  3 = *deforested*, 4 = *regrowth*, 5 = *water*, 6 = *other*
+- **Derived layer**: `UndisturbedDegradedForest` — 1 = *undisturbed*
+  (TransitionMap classes 10–12), 2 = *degraded* (classes 21–26)
+- **Tiles**: 4 × (3 static + 1 derived + 11 annual) = **60 tile tasks** (plus
+  province-wide versions: 4 static tasks + 11 annual tasks)
+- **Panel variables**: `tmf_prop_undisturbed`, `tmf_prop_deforested`,
+  year of deforestation/degradation, transition class
+
+The script is long because it exports 5 layers at once (3 static + 1 derived +
+annual collection). The map-preview block is included so layers can be
+inspected before pressing **Run** in the *Tasks* panel.
+
+```js
+// ============================================================
+// JRC TMF v1_2025 — Batch Export for East Kalimantan (Kaltim)
+// 5 layers × (province-wide + 4-tile versions)
+// Version: TMF v1_2025 (Landsat Collection 2, updated through 2025)
+// Resolution: 30 m  |  CRS: EPSG:4326
+// ============================================================
+
+var ROI           = ee.FeatureCollection("projects/ee-alfanugraha/assets/kaltim_kemendagri_2024");
+var EXPORT_FOLDER = 'TMF_Kaltim_v2025';
+var SCALE         = 30;
+var CRS           = 'EPSG:4326';
+var MAX_PIXELS    = 1e13;
+
+var geometry = ROI.geometry();
+
+// Load & mosaic TMF ImageCollections (split by continent)
+var TransSubtypes = ee.ImageCollection('projects/JRC/TMF/v1_2025/TransitionMap_Subtypes').mosaic();
+var DegradYear    = ee.ImageCollection('projects/JRC/TMF/v1_2025/DegradationYear').mosaic();
+var DeforYear     = ee.ImageCollection('projects/JRC/TMF/v1_2025/DeforestationYear').mosaic();
+var AnnualChanges = ee.ImageCollection('projects/JRC/TMF/v1_2025/AnnualChanges').mosaic();
+
+var TransSubtypes_kaltim = TransSubtypes.clip(geometry);
+var DegradYear_kaltim    = DegradYear.clip(geometry);
+var DeforYear_kaltim     = DeforYear.clip(geometry);
+
+// 2×2 tile grid
+var tiles = [
+  {name: 'NW', geom: ee.Geometry.Rectangle([113.84,  0.08, 116.45,  2.57])},
+  {name: 'NE', geom: ee.Geometry.Rectangle([116.45,  0.08, 119.06,  2.57])},
+  {name: 'SW', geom: ee.Geometry.Rectangle([113.84, -2.41, 116.45,  0.08])},
+  {name: 'SE', geom: ee.Geometry.Rectangle([116.45, -2.41, 119.06,  0.08])}
+];
+
+// Derive "Undisturbed & Degraded TMF" from TransitionMap
+//   Undisturbed : classes 10, 11, 12
+//   Degraded    : classes 21, 22, 23, 24, 25, 26
+var undisturbed = TransSubtypes.gte(10).and(TransSubtypes.lte(12));
+var degraded    = TransSubtypes.gte(21).and(TransSubtypes.lte(26));
+var UndistDegradForest = undisturbed.multiply(1)
+  .where(degraded, 2)
+  .rename('UndisturbedDegradedForest')
+  .clip(geometry)
+  .selfMask();
+
+// Annual Change Collection 2015–2025 (11 bands)
+var annualBands = [];
+for (var yr = 2015; yr <= 2025; yr++) annualBands.push('Dec' + yr);
+var AnnualChange_2015_2025 = AnnualChanges.select(annualBands).clip(geometry);
+
+// ── Province-wide exports (4 static + 11 annual) ────────────────────────────
+Export.image.toDrive({
+  image: TransSubtypes_kaltim,
+  description: 'JRC_TMF_TransitionMap_Subtypes_Kaltim_v2025',
+  folder: EXPORT_FOLDER,
+  fileNamePrefix: 'JRC_TMF_TransitionMap_Subtypes_Kaltim_v2025',
+  scale: SCALE, region: geometry, crs: CRS, maxPixels: MAX_PIXELS,
+  fileFormat: 'GeoTIFF', formatOptions: { cloudOptimized: true }
+});
+Export.image.toDrive({
+  image: DegradYear_kaltim,
+  description: 'JRC_TMF_DegradationYear_Kaltim_v2025',
+  folder: EXPORT_FOLDER,
+  fileNamePrefix: 'JRC_TMF_DegradationYear_Kaltim_v2025',
+  scale: SCALE, region: geometry, crs: CRS, maxPixels: MAX_PIXELS,
+  fileFormat: 'GeoTIFF', formatOptions: { cloudOptimized: true }
+});
+Export.image.toDrive({
+  image: DeforYear_kaltim,
+  description: 'JRC_TMF_DeforestationYear_Kaltim_v2025',
+  folder: EXPORT_FOLDER,
+  fileNamePrefix: 'JRC_TMF_DeforestationYear_Kaltim_v2025',
+  scale: SCALE, region: geometry, crs: CRS, maxPixels: MAX_PIXELS,
+  fileFormat: 'GeoTIFF', formatOptions: { cloudOptimized: true }
+});
+Export.image.toDrive({
+  image: UndistDegradForest,
+  description: 'JRC_TMF_UndisturbedDegradedForest_Kaltim_v2025',
+  folder: EXPORT_FOLDER,
+  fileNamePrefix: 'JRC_TMF_UndisturbedDegradedForest_Kaltim_v2025',
+  scale: SCALE, region: geometry, crs: CRS, maxPixels: MAX_PIXELS,
+  fileFormat: 'GeoTIFF', formatOptions: { cloudOptimized: true }
+});
+
+// One file per year (11 tasks)
+for (var yr = 2015; yr <= 2025; yr++) {
+  var band  = 'Dec' + yr;
+  var label = 'JRC_TMF_AnnualChange_' + yr + '_Kaltim_v2025';
+  Export.image.toDrive({
+    image: AnnualChanges.select(band).clip(geometry),
+    description: label, folder: EXPORT_FOLDER, fileNamePrefix: label,
+    scale: SCALE, region: geometry, crs: CRS, maxPixels: MAX_PIXELS,
+    fileFormat: 'GeoTIFF', formatOptions: { cloudOptimized: true }
+  });
+}
+
+// ── Per-tile exports (same layers in NW/NE/SW/SE) ───────────────────────────
+tiles.forEach(function(tile) {
+  var tileGeom = tile.geom;
+  var tileTag  = '_Kaltim_' + tile.name + '_v2025';
+
+  Export.image.toDrive({
+    image: TransSubtypes_kaltim,
+    description: 'TMF_TransSubtypes' + tileTag,
+    folder: EXPORT_FOLDER,
+    fileNamePrefix: 'JRC_TMF_TransitionMap_Subtypes' + tileTag,
+    scale: SCALE, region: tileGeom, crs: CRS, maxPixels: MAX_PIXELS,
+    fileFormat: 'GeoTIFF', formatOptions: { cloudOptimized: true }
+  });
+  Export.image.toDrive({
+    image: DegradYear_kaltim,
+    description: 'TMF_DegradationYear' + tileTag,
+    folder: EXPORT_FOLDER,
+    fileNamePrefix: 'JRC_TMF_DegradationYear' + tileTag,
+    scale: SCALE, region: tileGeom, crs: CRS, maxPixels: MAX_PIXELS,
+    fileFormat: 'GeoTIFF', formatOptions: { cloudOptimized: true }
+  });
+  Export.image.toDrive({
+    image: DeforYear_kaltim,
+    description: 'TMF_DeforestationYear' + tileTag,
+    folder: EXPORT_FOLDER,
+    fileNamePrefix: 'JRC_TMF_DeforestationYear' + tileTag,
+    scale: SCALE, region: tileGeom, crs: CRS, maxPixels: MAX_PIXELS,
+    fileFormat: 'GeoTIFF', formatOptions: { cloudOptimized: true }
+  });
+  Export.image.toDrive({
+    image: UndistDegradForest,
+    description: 'TMF_UndistDegradForest' + tileTag,
+    folder: EXPORT_FOLDER,
+    fileNamePrefix: 'JRC_TMF_UndisturbedDegradedForest' + tileTag,
+    scale: SCALE, region: tileGeom, crs: CRS, maxPixels: MAX_PIXELS,
+    fileFormat: 'GeoTIFF', formatOptions: { cloudOptimized: true }
+  });
+  var years = [2015,2016,2017,2018,2019,2020,2021,2022,2023,2024,2025];
+  years.forEach(function(yr) {
+    Export.image.toDrive({
+      image: AnnualChanges.select('Dec' + yr).clip(geometry),
+      description: 'TMF_AnnChange_' + yr + tileTag,
+      folder: EXPORT_FOLDER,
+      fileNamePrefix: 'JRC_TMF_AnnualChange_' + yr + tileTag,
+      scale: SCALE, region: tileGeom, crs: CRS, maxPixels: MAX_PIXELS,
+      fileFormat: 'GeoTIFF', formatOptions: { cloudOptimized: true }
+    });
+  });
+});
+```
+
+::: {.callout-note}
+The *Undisturbed & Degraded Forest* layer is **not** available as a standalone
+GEE asset in v1_2025; here it is derived from `TransitionMap_Subtypes`
+following the TMF Data Users Guide (classes 10–12 = *undisturbed*, 21–26 =
+*degraded*). Verify against the official FTP GeoTIFF if needed.
+:::
+
+## 8. MapBiomas Indonesia Collection 4 — annual LULC
+
+- **Source**: `projects/mapbiomas-public/assets/indonesia/lulc/collection4/mapbiomas_indonesia_collection4_coverage_v2`
+- **Native resolution**: 30 m
+- **Bands**: `classification_<year>` for 2014 – 2024
+- **Level-2 classes retained** (14 classes, one being *Not Observed*):
+
+| Code | Class |
+|---|---|
+| 3  | Forest Formation |
+| 5  | Mangrove |
+| 76 | Peat Swamp Forest |
+| 13 | Non-Forest Natural Vegetation |
+| 40 | Rice Paddy |
+| 35 | Oil Palm |
+| 9  | Pulpwood Plantation |
+| 21 | Other Agriculture |
+| 30 | Mining Pit |
+| 24 | Urban Area |
+| 25 | Other Non-Vegetation |
+| 31 | Aquaculture |
+| 33 | River, Lake, Ocean |
+| 27 | Not Observed |
+
+- **Tiles**: 4 × 11 years = **44 tiles**
+- **Starts in 2014**: needed as a *baseline* to compute
+  Δpp(2015) = LC(2015) − LC(2014)
+- **Panel variables**: proportion per class per district, Δpp/year, built-up
+  growth, plantation expansion, transitions, *Forest Formation* fragmentation
+
+```js
+// ==========================================
+// MapBiomas Indonesia Collection 4 — Land Cover 2014–2024
+// ==========================================
+
+var kaltim    = ee.FeatureCollection("projects/ee-alfanugraha/assets/kaltim_kemendagri_2024");
+var mapbiomas = ee.Image("projects/mapbiomas-public/assets/indonesia/lulc/collection4/mapbiomas_indonesia_collection4_coverage_v2");
+
+// 2×2 tile grid
+var tiles = [
+  {name: 'NW', geom: ee.Geometry.Rectangle([113.84,  0.08, 116.45,  2.57])},
+  {name: 'NE', geom: ee.Geometry.Rectangle([116.45,  0.08, 119.06,  2.57])},
+  {name: 'SW', geom: ee.Geometry.Rectangle([113.84, -2.41, 116.45,  0.08])},
+  {name: 'SE', geom: ee.Geometry.Rectangle([116.45, -2.41, 119.06,  0.08])}
+];
+
+// Level-2 classes retained
+var classValues = [3, 5, 76, 13, 40, 35, 9, 21, 30, 24, 25, 31, 33, 27];
+var names = [
+  "Forest Formation","Mangrove","Peat Swamp Forest","Non-Forest Natural Vegetation",
+  "Rice Paddy","Oil Palm","Pulpwood Plantation","Other Agriculture",
+  "Mining Pit","Urban Area","Other Non-Vegetation","Aquaculture",
+  "River, Lake, Ocean","Not Observed"
+];
+
+// Export each year × each tile (44 tasks)
+var years = [2014,2015,2016,2017,2018,2019,2020,2021,2022,2023,2024];
+years.forEach(function(year) {
+  var bandName = 'classification_' + year;
+  var image    = mapbiomas.select(bandName);
+
+  tiles.forEach(function(tile) {
+    var clipped = image.clip(tile.geom);
+    Export.image.toDrive({
+      image:          clipped,
+      description:    'MapBiomas_' + year + '_' + tile.name,
+      folder:         'satellite_data',
+      fileNamePrefix: 'MapBiomas_Kaltim_' + year + '_' + tile.name,
+      region:         tile.geom,
+      scale:          30,
+      crs:            'EPSG:4326',
+      maxPixels:      1e13,
+      fileFormat:     'GeoTIFF'
+    });
+  });
+});
+```
+
+::: {.callout-note}
+Collection 4 **has no standalone Shrub class**; class 13 (*Non-Forest Natural
+Vegetation*) is used as a proxy when computing transition covariates.
+:::
+
+## 9. NASADEM — terrain (static)
+
+- **Source**: `NASA/NASADEM_HGT/001`
+- **Native resolution**: 30 m
+- **Products**: `ee.Terrain.products(dem)` → elevation, *slope*, *aspect*
+- **Tiles**: 4 (static, exported once)
+- **Panel variables**: `elevation`, `slope`, `northness` (cos aspect),
+  `eastness` (sin aspect) — the sin/cos transform is applied in R because
+  averaging compass degrees is meaningless
+
+```js
+// ============================================================
+// NASADEM Terrain — elevation / slope / aspect (static)
+// ============================================================
+var DEM_ASSET    = "NASA/NASADEM_HGT/001";
+var STUDY_AREA   = "projects/ee-alfanugraha/assets/kaltim_kemendagri_2024";
+var DRIVE_FOLDER = "terrain_kaltim";
+var SCALE        = 30;
+var CRS          = 'EPSG:4326';
+var MAX_PIXELS   = 1e13;
+
+var kaltim     = ee.FeatureCollection(STUDY_AREA);
+var kaltimGeom = kaltim.geometry();
+
+var dem         = ee.Image(DEM_ASSET);
+var terrain     = ee.Terrain.products(dem);
+var terrainData = terrain.select(['elevation', 'slope', 'aspect'])
+                         .clip(kaltimGeom)
+                         .toFloat();
+
+var tiles = {
+  'NW': ee.Geometry.Rectangle([113.84,  0.08, 116.45,  2.57]),
+  'NE': ee.Geometry.Rectangle([116.45,  0.08, 119.06,  2.57]),
+  'SW': ee.Geometry.Rectangle([113.84, -2.41, 116.45,  0.08]),
+  'SE': ee.Geometry.Rectangle([116.45, -2.41, 119.06,  0.08])
+};
+
+['NW', 'NE', 'SW', 'SE'].forEach(function(tileName) {
+  Export.image.toDrive({
+    image:          terrainData,
+    description:    'Terrain_Kaltim_' + tileName,
+    folder:         DRIVE_FOLDER,
+    fileNamePrefix: 'Terrain_Kaltim_' + tileName,
+    region:         tiles[tileName],
+    scale:          SCALE,
+    maxPixels:      MAX_PIXELS,
+    crs:            CRS
+  });
+});
+```
+
+## 10. Non-GEE sources
+
+Two sources are not acquired through Earth Engine; they are documented here
+so that the pipeline remains reproducible.
+
+### 10a. TerraClimate (direct download)
+
+- **Source**: University of Idaho / Climatology Lab —
+  <https://www.climatologylab.org/terraclimate.html>
+- **Method**: download NetCDF rasters per variable per year, then crop to
+  Kaltim in R (see Step 0c).
+- **Native resolution**: 1/24° (~4 km), monthly
+- **Variables**: `pdsi`, `aet`, `def`, `pet`, `soil`, `srad`, `tmax`, `tmin`,
+  `vpd`
+- **Count**: 1,188 monthly rasters (132 months × 9 variables) — **not tiled**
+- **Note**: `tmax`/`tmin` overlap with ERA5 — check collinearity in Steps 6/8.
+
+### 10b. Esri Living Atlas 10 m LULC (direct download)
+
+- **Source**: Esri Living Atlas Sentinel-2 10 m Land Cover —
+  <https://livingatlas.arcgis.com/landcover/>
+- **Method**: download UTM tiles per year (not via GEE API).
+- **Native resolution**: 10 m, annual
+- **Period**: 2017 – 2025 (9 years)
+- **Tiles**: 3 UTM zones per year → **27** tiles total
+- **Variables**: Esri LULC class (9 Level-1 classes)
+- **Note**: the legend differs from MapBiomas; both are kept as separate
+  covariate sets.
+
+## Tile-count summary
+
+| Source | Period | Tiles |
+|---|---|---|
+| CHIRPS | 120 months × 4 | 480 |
+| ERA5-Land | 120 months × 4 (3 bands/file) | 480 |
+| MODIS LST | 120 months × 2 × 4 | 960 |
+| MODIS Vegetation | 120 months × 2 × 4 | 960 |
+| Landsat 8 NDWI/TCW | 10 years × 2 × 4 | 80 |
+| VIIRS NTL | 10 years × 4 | 40 |
+| JRC TMF (annual) | 10 years × 4 | 40 |
+| JRC TMF (static) | 4 layers × 4 | 16 |
+| MapBiomas | 11 years × 4 | 44 |
+| Esri LULC | 9 years × 3 UTM | 27 |
+| NASADEM | 1 × 4 | 4 |
+| **Total tiled** |  | **3,131** |
+| TerraClimate | 132 months × 9 vars | 1,188 (not tiled) |

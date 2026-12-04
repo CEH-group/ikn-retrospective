@@ -1,0 +1,196 @@
+# Covariate Exploration 
+
+This chapter conducts an exploratory data analysis of all candidate climatic, vegetation, topographic, land-use/land-cover change (**MapBiomas Collection 4** & **JRC TMF**), and socio-demographic variables, Spearman rank correlations, and *Variance Inflation Factor* (VIF) diagnostics prior to covariate selection in the next few chapters.
+
+```{r setup-ch6}
+source("R/00_setup_and_prep.R")
+source("R/01_eda_helpers.R")
+
+master     <- readRDS("outputs/data/master_panel.rds")
+step06_eda <- readRDS("outputs/data/step06_covariate_eda.rds")
+df         <- master$df
+shp        <- master$shp
+```
+
+## Covariate quality check
+
+Conversely, the table below documents an artificial spike in `esri_pct_trees` across all 10 districts specifically in **2023**, confirming that Esri LULC should be excluded in favor of **MapBiomas Collection 4** and **JRC TMF**.
+
+```{r tbl-esri-audit}
+fmt_tbl(
+  step06_eda$esri_audit,
+  caption = "Esri LULC quality check (`esri_pct_trees`, %): unusual spike in 2023 across all 10 districts",
+  digits = 1
+)
+```
+
+## Univariate summary & bivariate correlations with outcomes
+
+```{r tbl-cov-summary}
+fmt_tbl(
+  step06_eda$cov_summary |> dplyr::arrange(dplyr::desc(abs(cor_malaria_inc))),
+  caption = "Univariate Distributions of Candidate Covariates & Spearman Correlations with Malaria and Dengue Incidence",
+  digits = 3,
+  scroll = TRUE
+)
+```
+
+## Bivariate & spatio-temporal visualisations of key covariates
+
+::: {.panel-tabset}
+
+### Dual Time Series: Malaria vs. Precipitation 
+
+```{r fig-ts2-mal-precip, fig.height=6.5}
+GHRexplore::plot_timeseries2(
+  data = df,
+  var = c("malaria_cases", "precip"),
+  type = c("inc", "cov"),
+  time = "date",
+  area = "district_name",
+  pop = "population",
+  free_y_scale = TRUE,
+  title = "Malaria Incidence (/100k) vs. Monthly Precipitation",
+  var_label = c("Malaria / 100k", "Precipitation (mm)")
+)
+```
+
+### Dual Time Series: Dengue vs. Maximum Temperature 
+
+```{r fig-ts2-den-tmax, fig.height=6.5}
+GHRexplore::plot_timeseries2(
+  data = df,
+  var = c("dengue_cases", "tmax"),
+  type = c("inc", "cov"),
+  time = "date",
+  area = "district_name",
+  pop = "population",
+  free_y_scale = TRUE,
+  title = "Dengue Incidence (/100k) vs. Monthly Maximum Temperature",
+  var_label = c("Dengue / 100k", "Tmax (°C)")
+)
+```
+
+### Bivariate: Malaria vs. TWI & Oil Palm (`plot_bivariate`)
+
+```{r fig-biv-mal, fig.height=5.5}
+p1 <- GHRexplore::plot_bivariate(
+  data = df,
+  var = c("twi", "malaria_inc_100k"),
+  area = "district_name",
+  title = "TWI vs. Malaria Incidence (/100k)"
+)
+p2 <- GHRexplore::plot_bivariate(
+  data = df,
+  var = c("mb_pct_oilpalm", "malaria_inc_100k"),
+  area = "district_name",
+  title = "MapBiomas Oil Palm (%) vs. Malaria Incidence (/100k)"
+)
+p1 + p2
+```
+
+### Bivariate: Dengue vs. Urbanization & NTL (`plot_bivariate`)
+
+```{r fig-biv-den, fig.height=5.5}
+p3 <- GHRexplore::plot_bivariate(
+  data = df,
+  var = c("mb_pct_urban_area", "dengue_inc_100k"),
+  area = "district_name",
+  title = "MapBiomas Urban Area (%) vs. Dengue Incidence (/100k)"
+)
+p4 <- GHRexplore::plot_bivariate(
+  data = df,
+  var = c("ntl_log1p", "dengue_inc_100k"),
+  area = "district_name",
+  title = "Night-Time Lights (log1p) vs. Dengue Incidence (/100k)"
+)
+p3 + p4
+```
+
+### Spatial Distribution Maps of Key Covariates (`plot_map`)
+
+```{r fig-map-covs, fig.height=7}
+pm1 <- GHRexplore::plot_map(
+  data = df, var = "twi", time = "date", area = "district_name",
+  type = "cov", map = shp, map_area = "district_name", aggregate_time = "all",
+  palette = "Teal", title = "Topographic Wetness Index (TWI)"
+)
+pm2 <- GHRexplore::plot_map(
+  data = df, var = "mb_pct_forest_formation", time = "date", area = "district_name",
+  type = "cov", map = shp, map_area = "district_name", aggregate_time = "all",
+  palette = "Greens", title = "MapBiomas Forest Formation (%)"
+)
+pm3 <- GHRexplore::plot_map(
+  data = df, var = "mb_pct_oilpalm", time = "date", area = "district_name",
+  type = "cov", map = shp, map_area = "district_name", aggregate_time = "all",
+  palette = "Oranges", title = "MapBiomas Oil Palm (%)"
+)
+pm4 <- GHRexplore::plot_map(
+  data = df, var = "ntl_log1p", time = "date", area = "district_name",
+  type = "cov", map = shp, map_area = "district_name", aggregate_time = "all",
+  palette = "Purp", title = "Night-Time Lights (log1p)"
+)
+(pm1 + pm2) / (pm3 + pm4)
+```
+
+:::
+
+## Multivariate collinearity: correlation matrix & VIF check
+
+```{r fig-cor-matrix, fig.height=9, fig.width=10}
+GHRexplore::plot_correlation(
+  data = df,
+  var = step06_eda$core_eda_vars,
+  method = "spearman",
+  plot_type = c("circle", "number"),
+  scale = 0.75,
+  title = "Spearman Correlation Matrix of Core Covariates (Climate, Vegetation, Terrain, LULC & Socio-Urban)"
+)
+```
+
+::: {.panel-tabset}
+
+### Highly Collinear Pairs ($|r_s| \ge 0.75$)
+
+```{r tbl-high-cor}
+fmt_tbl(
+  head(step06_eda$high_cor_pairs, 30),
+  caption = "Top 30 Most Highly Correlated Covariate Pairs (|r| >= 0.75)",
+  digits = 3,
+  scroll = TRUE
+)
+```
+
+### Initial VIF (25 Core Covariates)
+
+```{r tbl-vif-init}
+fmt_tbl(
+  step06_eda$vif_core,
+  caption = "Variance Inflation Factors (VIF) Prior to Multicollinearity Pruning",
+  digits = 2
+)
+```
+
+### Post-Pruning VIF ($\text{VIF} \le 10$)
+
+```{r tbl-vif-pruned}
+fmt_tbl(
+  step06_eda$vif_pruned$final_vif,
+  caption = "Core Covariate Set Free of Severe Multicollinearity (VIF <= 10; TWI, Precip, and Temp Protected)",
+  digits = 2
+)
+```
+
+:::
+
+## Implications for the next steps
+
+- Strong collinearity clusters exist across:
+
+  (a) **urbanization** (`pop_density`, `mb_pct_urban_area`, `ntl_log1p`),
+  (b) **forest cover & elevation** (`tmf_pct_undisturbed`, `mb_pct_forest_formation`, `elev`), and 
+  (c) **temperature & water balance** (`temp`, `tmax`, `pet`, `srad`).
+  
+- In the next chapter, every candidate is still screened individually (*univariate screening*) so that representative selection within clusters is empirically guided by **DIC & WAIC**, followed by correlation deduplication and VIF control before the multivariate *backward drop-one* selection in [Multivariate Selection](09_multivariate_selection.qmd) Chapter.
+
+

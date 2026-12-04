@@ -1,0 +1,106 @@
+# Combination of Temporal + Spatial Random Effects 
+
+In this chapter, the optimal *temporal random effect* from Chapter [Temporal Random Effect](03_temporal_re.qmd) is selected and then combined systematically with every candidate *spatial random effect* (`none`, `IID`, `Besag`, `BesagProper`, `BYM`, `BYM2`) to determine the best combined *spatio-temporal random effect* structure based on **DIC**, **WAIC**, and **LMS**.
+
+Beyond separable structures (`ST1`–`ST5`), two non-separable space–time interaction extensions (`ST6`: Knorr-Held Type-I `st_idx` IID; `ST7`: district-replicated annual IID) are also evaluated to diagnose residual spatio-temporal variability prior to introducing environmental covariates.
+
+
+```{r setup-ch5}
+source("R/00_setup_and_prep.R")
+source("R/02_inla_gof_helpers.R")
+source("R/03_re_selection_helpers.R")
+
+master      <- readRDS("outputs/data/master_panel.rds")
+step02_lik  <- readRDS("outputs/data/step02_likelihood.rds")
+step03_temp <- readRDS("outputs/data/step03_temporal_re.rds")
+
+if (file.exists("outputs/data/step05_spatiotemporal_re.rds")) {
+  step05_st <- readRDS("outputs/data/step05_spatiotemporal_re.rds")
+} else {
+  step05_st <- list(
+    malaria = fit_spatiotemporal_re_candidates(
+      master$df, "malaria_cases",
+      family = step02_lik$malaria$best_family,
+      best_temp_term = step03_temp$malaria$best_term,
+      graph_path = master$graph_path, nthreads = 4
+    ),
+    dengue = fit_spatiotemporal_re_candidates(
+      master$df, "dengue_cases",
+      family = step02_lik$dengue$best_family,
+      best_temp_term = step03_temp$dengue$best_term,
+      graph_path = master$graph_path, nthreads = 4
+    )
+  )
+  save_step_artifact(step05_st, "step05_spatiotemporal_re")
+}
+```
+
+## Comparison of Combined Temporal × Spatial Random Effects
+
+::: {.panel-tabset}
+
+### Malaria GoF Table
+
+```{r tbl-st-mal}
+fmt_tbl(
+  step05_st$malaria$gof |> dplyr::select(model_id, model_label, dic, delta_dic, waic, delta_waic, lms, mae, rmse),
+  caption = "Best Temporal RE × Candidate Spatial REs - Malaria",
+  digits = 2
+)
+```
+
+### Dengue GoF Table
+
+```{r tbl-st-den}
+fmt_tbl(
+  step05_st$dengue$gof |> dplyr::select(model_id, model_label, dic, delta_dic, waic, delta_waic, lms, mae, rmse),
+  caption = "Best Temporal RE × Candidate Spatial REs - Dengue",
+  digits = 2
+)
+```
+
+:::
+
+## Comparison of WAIC Visualisation 
+
+::: {.panel-tabset}
+
+### Malaria WAIC Comparison
+
+```{r fig-gof-st-mal, fig.height=5.5}
+if (!is.null(step05_st$malaria$ghr_models)) {
+  GHRmodel::plot_gof(
+    mod_gof = step05_st$malaria$ghr_models$mod_gof,
+    metric = "waic",
+    mod_label = step05_st$malaria$label_map,
+    var_arrange = "waic"
+  ) + ggplot2::labs(title = "Malaria - WAIC Comparison of Spatio-Temporal RE Structures")
+}
+```
+
+### Dengue WAIC Comparison
+
+```{r fig-gof-st-den, fig.height=5.5}
+if (!is.null(step05_st$dengue$ghr_models)) {
+  GHRmodel::plot_gof(
+    mod_gof = step05_st$dengue$ghr_models$mod_gof,
+    metric = "waic",
+    mod_label = step05_st$dengue$label_map,
+    var_arrange = "waic"
+  ) + ggplot2::labs(title = "Dengue - WAIC Comparison of Spatio-Temporal RE Structures")
+}
+```
+
+:::
+
+## Selected Spatio-Temporal Random Effect Structures
+
+- **Malaria:**
+  - Best **separable** combination: **`r step05_st$malaria$best_separable_label`**
+  - Best **overall** combination (including space–time interaction): **`r step05_st$malaria$best_overall_label`**
+- **Dengue:**
+  - Best **separable** combination: **`r step05_st$dengue$best_separable_label`**
+  - Best **overall** combination (including space–time interaction): **`r step05_st$dengue$best_overall_label`**
+
+
+

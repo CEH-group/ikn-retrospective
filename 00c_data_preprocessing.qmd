@@ -1,0 +1,102 @@
+---
+title: "Data preprocessing"
+subtitle: "extraction · mosaic · harmonisation · zonal statistics"
+---
+
+This part documents the R preprocessing from the **raw tiles** produced in
+[Data Collection](00b_data_collection.qmd) into the **district × month** panel read by
+[Step 1. Outcome Exploration](01_outcome_exploration.qmd). The full code for each data source lives
+in sub-chapters 1–6. This page covers the overall flow, shared conventions and a map of the sub-chapters.
+
+
+## Overall flow
+
+```{mermaid}
+flowchart LR
+  A["GEE tiles<br/>NW · NE · SW · SE"] --> B["mosaic_tiles()"]
+  B --> C["crop_mask()<br/>Kaltim boundary"]
+  C --> D["exact_extract()<br/>per district / subdistrict"]
+  D --> E["CSV per source<br/>data/output/csv/"]
+  E --> F["covariates.RDS / .csv<br/>(cumulative)"]
+  F --> G["District × month panel<br/>→ Step 1"]
+```
+
+## Sub-chapter map
+
+| Sub-chapter | Data source | Resolution | Frequency | Main output (`outputs/csv/`) |
+|---|---|:-:|:-:|---|
+| [1 Terrain](../preprocessing/01_extract_topo.qmd) | NASADEM: elevation, slope, aspect, TWI | 30 m | static | `topo_district_means.csv` |
+| [2 Climate](../preprocessing/02_extract_climate.qmd) | CHIRPS; TerraClimate | ~5.5 km;\
+                  ~4 km | monthly | `chirps_district_monthly.csv`, `terraclimate_district_monthly.csv` |
+| [3 Spectral & env.](../preprocessing/03_extract_spectral_env.qmd) | MODIS NDVI/EVI & LST; ERA5-Land; Landsat 8 NDWI/TCW; VIIRS NTL | 1 km;\
+                      ~11 km; \
+                      30 m;\
+                      ~500 m | monthly/annual | `ndvi_`, `evi_`, `lst_`, `era5_district_monthly.csv`; \
+                      `ndwi_`, `tcw_`, `ntl_district_annual.csv` |
+| [4 Forest dynamics](../preprocessing/04_extract_tmf_data.qmd) | JRC TMF: Annual Change + static layers | 30 m | annual/static | `tmf_a_…` to `tmf_g_…`, `tmf_final_district_panel.csv` |
+| [5 LULC Esri](../preprocessing/05_extract_lulc_esri.qmd) | Esri 10 m Annual Land Cover | 10 m | annual | `lulc_district_annual_*.csv`, `lulc_transition_*.csv`, `lulc_forest_fragmentation_*.csv` |
+| [6 LULC MapBiomas](../preprocessing/06_extract_lulc_mapbiomas.qmd) | MapBiomas Indonesia Collection 4 | 30 m | annual | `mapbiomas_district_annual_*.csv`, `mapbiomas_transition_*.csv` |
+
+
+: Preprocessing split by data source {tbl-colwidths="[16,26,14,12,32]"}
+
+## Shared conventions
+
+**Directories** (relative to `WORKDIR <- getwd()` in each script):
+
+| Path | Contents |
+|---|---|
+| `data/shp/` | raw GEE tiles + admin boundaries (`kaltim_kabkot_kemendagri_2024.shp`, `Kaltim_Kec_Kemendagri_2024.shp`) |
+| `outputs/csv/` | zonal-statistics results per source |
+| `outputs/rds/` | `covariates.RDS` (district sf + all covariates) |
+| `outputs/rst/`, `outputs/tif/` | province mosaics & GeoTIFF snapshots |
+
+**Configuration variables** reused in each *Configuration* chunk:
+`DIST_NAME_COL = "nama_kab"`, `SUBDIST_NAME_COL = "nama_kec"`,
+`YEAR_START` / `YEAR_END`, `YEARS_BEFORE` / `YEARS_AFTER` (pre/post-IKN split,
+groundbreaking 2022), and `REF_RES_DEG = 0.01` (~1.1 km reference grid for
+district-level GeoTIFF exports).
+
+**Shared helpers** live in `R/fn_preprocess.R` and are `source()`d by
+step 2–4:
+
+| Function | Purpose |
+|---|---|
+| `mosaic_tiles(files, fun)` | merge tiles into one `SpatRaster` (`"mean"` continuous, `"first"` classes) |
+| `crop_mask(r, boundary)` | crop + mask to the province boundary |
+| `extract_stats(r, polys, funs)` | coverage-weighted zonal statistics (`exactextractr`) |
+| `make_ref_raster(districts_sf, res_deg)` | reference grid for GeoTIFF export |
+| `check_tiles(cat_df, group_var, expected)` | validate tile count per period |
+| `save_as_tif(value_df, value_col, …)` | rasterize district values → GeoTIFF |
+| `compute_change(df, var, …)` | Δ mean post − pre IKN per district |
+
+Source-specific functions (tile catalogues, class legends,
+`merge_year_tiles()`, `compute_class_stats()`, fragmentation metrics) stay in
+their own files because their implementations differ between sources.
+
+::: {.callout-important}
+## Class (categorical) rasters
+Reprojecting class rasters (TMF, Esri, MapBiomas) **must** use
+`method = "near"` in `terra::project()`, and mosaics use `fun = "first"`.
+`bilinear` or `mean` produce invalid class codes.
+:::
+
+## Execution order
+
+`covariates.RDS` and `covariates.csv` are built **cumulatively**.
+`covariates.RDS` is created in 0c.1 (`covariates.csv` is first written in
+0c.2), and each later script up to 0c.5b appends columns to the same files.
+Run the sub-chapters in numeric order, and re-run the downstream scripts when
+one source is updated.
+
+## Collection summary
+
+| Output | Location | Used in |
+|---|---|---|
+| Province mosaics & snapshots | `outputs/rst/`, `outputs/tif/` | archive, visualisation (QGIS) |
+| Zonal-stats CSV per source | `outputs/csv/<source>_district_monthly.csv` / `_annual.csv` | input to 0c.6 |
+| District covariates (cumulative) | `outputs/rds/covariates.RDS`, `outputs/csv/covariates.csv` | exploration, maps |
+| Final panel | `cfg$data_csv` (see `R/config.R`) | **Step 1** |
+
+This final panel is what `read_panel(cfg)` reads in Step 1. From here on the
+INLA pipeline runs end to end without touching any raster.

@@ -1,0 +1,1289 @@
+---
+title: "4. Forest dynamics: JRC TMF"
+subtitle: "Annual change 2015–2025 · static layers · fragmentation"
+---
+
+## Load Libraries
+
+```{r libraries, warning=FALSE, message=FALSE}
+library(terra)
+library(tmap)
+library(ggplot2)
+library(exactextractr)
+library(sf)
+library(dplyr)
+library(tidyr)
+library(readr)
+library(scales)
+library(knitr)
+library(landscapemetrics)   # FRAGSTATS-style landscape metrics
+```
+
+## Configuration
+
+File naming conventions:
+
+- **Annual Change (GEE exports, 4 Kaltim tiles × 11 years = 44 files):**
+  `JRC_TMF_AnnualChange_{YYYY}_Kaltim_{TILE}_v2025.tif`
+- **Static layers (JRC direct download, 2 regional tiles each):**
+  `JRC_TMF_DeforestationYear_INT_1982_2025_v1_ASI_*_{N0|N10}_E110.tif`
+  `JRC_TMF_UndisturbedDegradedForest_v1_1982_2025_ASI_*_{N0|N10}_E110.tif`
+  `JRC_TMF_TransitionMap_MainClasses_v1_1982_2025_ASI_*_{N0|N10}_E110.tif`
+
+Both `N0_E110` (lat −10° to 0°) and `N10_E110` (lat 0°–10°N) tiles are needed to
+cover East Kalimantan's full latitudinal range (~−4.5° to 4.5°N).
+
+```{r config}
+WORKDIR <- getwd()
+
+# ── Input directories ──────────────────────────────────────────────────────────
+TMF_AC_DIR     <- paste0(WORKDIR, "/data/base/rst/tmf/annual_change/")
+# JRC_TMF_AnnualChange_{YYYY}_Kaltim_{TILE}_v2025.tif
+
+TMF_STATIC_DIR <- paste0(WORKDIR, "/data/base/rst/tmf/static/")
+# JRC_TMF_DeforestationYear_INT_1982_2025_v1_ASI_*_{N0|N10}_E110.tif
+# JRC_TMF_UndisturbedDegradedForest_v1_1982_2025_ASI_*_{N0|N10}_E110.tif
+# JRC_TMF_TransitionMap_MainClasses_v1_1982_2025_ASI_*_{N0|N10}_E110.tif
+
+# ── Output directories ─────────────────────────────────────────────────────────
+OUT_CSV   <- paste0(WORKDIR, "/data/output/csv/")
+OUT_RDS   <- paste0(WORKDIR, "/data/output/rds/")
+OUT_TIF   <- paste0(WORKDIR, "/data/output/tif/")
+
+# ── Shapefiles ─────────────────────────────────────────────────────────────────
+DISTRICT_SHP    <- paste0(WORKDIR, "/data/base/kaltim_kabkot_kemendagri_2024.shp")
+SUBDISTRICT_SHP <- paste0(WORKDIR, "/data/base/Kaltim_Kec_Kemendagri_2024.shp")
+
+# ── Column names ───────────────────────────────────────────────────────────────
+DIST_NAME_COL    <- "nama_kab"   # ⚠ verify after loading
+SUBDIST_NAME_COL <- "nama_kec"   # ⚠ verify after loading
+
+# ── Study period ───────────────────────────────────────────────────────────────
+YEAR_START     <- 2015
+YEAR_END       <- 2025
+YEARS          <- YEAR_START:YEAR_END
+YEARS_BEFORE   <- 2015:2021
+YEARS_AFTER    <- 2022:2024
+SNAPSHOT_YEAR  <- 2023
+REF_RES_DEG    <- 0.01
+REF_CRS        <- "EPSG:4326"
+
+IKN_DISTRICTS  <- c("Penajam Paser Utara", "Kutai Kartanegara")
+
+# ── TMF class codes (confirmed from JRC_TMF_AnnualChange_2015_Kaltim_NW_v2025.tif) ──
+# uint8; class 0 = background / outside study area
+TMF_CLASSES <- c(
+  undisturbed = 1L,
+  degraded    = 2L,
+  deforested  = 3L,
+  regrowth    = 4L,
+  water       = 5L,
+  other       = 6L
+)
+FOREST_CLASSES <- c(1L, 2L, 4L)   # broad forest: undisturbed + degraded + regrowth
+UNDIST_CLASSES <- c(1L)            # strict (undisturbed only)
+
+# ── Performance knobs ──────────────────────────────────────────────────────────
+# Aggregation factor for stability stack and fragmentation (30 m → FACTOR × 30 m).
+# Factor 8 = 240 m; reduces memory ~64× at some spatial precision cost.
+# Set to 1L to keep native 30 m (requires ~16 GB free RAM for stability stack).
+STAB_AGG_FACTOR <- 8L
+FRAG_AGG_FACTOR <- 8L
+```
+
+## Helper Functions
+
+```{r functions}
+# ── Shared helpers → R/fn_preprocess.R ──────────────────────────────────────
+# mosaic_tiles(), crop_mask(), extract_stats(), make_ref_raster(),
+# check_tiles(), save_as_tif(), compute_change()
+fn_pp <- c("R/fn_preprocess.R", "../R/fn_preprocess.R",
+           "inla_pipeline/R/fn_preprocess.R")
+source(fn_pp[file.exists(fn_pp)][1])
+
+# ── Build catalogue for TMF Annual Change (GEE Kaltim tiles) ─────────────────
+# Pattern: JRC_TMF_AnnualChange_{YYYY}_Kaltim_{TILE}_v2025.tif
+build_catalog_tmf_ac <- function(dir,
+                                  year_start = YEAR_START,
+                                  year_end   = YEAR_END) {
+  files <- list.files(
+    dir,
+    pattern    = "JRC_TMF_AnnualChange_\\d{4}_Kaltim_(NW|NE|SW|SE)_v2025\\.tif$",
+    full.names = TRUE
+  )
+  if (length(files) == 0)
+    stop("No TMF AnnualChange files in: ", dir,
+         "\n  Expected: JRC_TMF_AnnualChange_{YYYY}_Kaltim_{TILE}_v2025.tif")
+
+  data.frame(path = files) |>
+    mutate(
+      fname = basename(path),
+      year  = as.integer(sub("JRC_TMF_AnnualChange_(\\d{4})_Kaltim.*", "\\1", fname)),
+      tile  = sub(".*Kaltim_(NW|NE|SW|SE)_v2025\\.tif$",               "\\1", fname)
+    ) |>
+    filter(year >= year_start, year <= year_end) |>
+    arrange(year, tile)
+}
+
+# ── Load JRC static layer (N0_E110 + N10_E110 regional tiles) ─────────────────
+# Mosaics both tiles and crops/masks to Kaltim boundary.
+load_static_tmf <- function(dir, layer_pattern, boundary) {
+  files <- list.files(dir, pattern = layer_pattern, full.names = TRUE,
+                      ignore.case = TRUE)
+  if (length(files) == 0)
+    stop("No static TMF files found.\n  Dir: ", dir,
+         "\n  Pattern: ", layer_pattern)
+  message("  Found ", length(files), " tile(s):")
+  for (f in basename(files)) message("    ", f)
+
+  r        <- mosaic_tiles(files, fun = "first")
+  r_kaltim <- crop_mask(r, boundary)
+  message("  ✓ Mosaicked and masked to Kaltim.")
+  r_kaltim
+}
+
+# ── Set class 0 to NA (AnnualChange background) ───────────────────────────────
+na_background_tmf <- function(r) {
+  classify(r, matrix(c(0, NA), nrow = 1, ncol = 2))
+}
+
+# ── Extract TMF class fractions (uses exactextractr::exact_extract fun="frac") ─
+# r must have 0 replaced with NA first (use na_background_tmf).
+# Returns a data.frame with columns frac_1 … frac_6 for the polygons in polys.
+extract_class_fracs <- function(r, polys) {
+  exact_extract(r, polys, fun = "frac", progress = FALSE)
+}
+
+# ── Rename frac_N columns to TMF class names ──────────────────────────────────
+rename_tmf_fracs <- function(df, prefix = "tmf_pct_") {
+  map_vec <- c(
+    frac_1 = paste0(prefix, "undisturbed"),
+    frac_2 = paste0(prefix, "degraded"),
+    frac_3 = paste0(prefix, "deforested"),
+    frac_4 = paste0(prefix, "regrowth"),
+    frac_5 = paste0(prefix, "water"),
+    frac_6 = paste0(prefix, "other")
+  )
+  present <- intersect(names(map_vec), names(df))
+  rename(df, !!!setNames(names(map_vec[present]), map_vec[present]))
+}
+
+extract_tmf_annual_dist <- function(cat_df, dist_sf, boundary, dist_col) {
+  year_list <- sort(unique(cat_df$year))
+  message("  Extracting TMF class fracs: ", length(year_list),
+          " years × 2 admin levels...")
+
+  results <- lapply(year_list, function(yr) {
+    files <- cat_df |> filter(year == yr) |> pull(path)
+    r     <- mosaic_tiles(files) |> crop_mask(boundary) |> na_background_tmf()
+
+    # District fractions
+    frac_d <- extract_class_fracs(r, dist_sf) |> rename_tmf_fracs()
+    d <- bind_cols(data.frame(year = yr, nm = dist_sf[[dist_col]]), frac_d)
+    names(d)[names(d) == "nm"] <- dist_col
+
+    # Subdistrict fractions
+    # frac_s <- extract_class_fracs(r, subdist_sf) |> rename_tmf_fracs()
+    # s <- bind_cols(data.frame(year = yr, nm = subdist_sf[[subdist_col]]), frac_s)
+    # names(s)[names(s) == "nm"] <- subdist_col
+
+    writeRaster(r, 
+                file.path(paste0("D:/My_Study/gee-py/kaltim_env_data/TMF_Kaltim_v2025/Annual_change/JRC_TMF_AnnualChg_", yr, "_Kaltim.tif")),
+                overwrite = TRUE, gdal = c("COMPRESS=LZW"))
+    message("    ✓ Year ", yr)
+    list(district = d)
+  })
+
+  list(
+    district    = bind_rows(lapply(results, `[[`, "district"))
+  )
+}
+
+# ── Extract TMF class fractions per year (district + subdistrict) ─────────────
+extract_tmf_annual <- function(cat_df, dist_sf, subdist_sf, boundary,
+                                dist_col, subdist_col) {
+  year_list <- sort(unique(cat_df$year))
+  message("  Extracting TMF class fracs: ", length(year_list),
+          " years × 2 admin levels...")
+
+  results <- lapply(year_list, function(yr) {
+    files <- cat_df |> filter(year == yr) |> pull(path)
+    r     <- mosaic_tiles(files) |> crop_mask(boundary) |> na_background_tmf()
+
+    # District fractions
+    frac_d <- extract_class_fracs(r, dist_sf) |> rename_tmf_fracs()
+    d <- bind_cols(data.frame(year = yr, nm = dist_sf[[dist_col]]), frac_d)
+    names(d)[names(d) == "nm"] <- dist_col
+
+    # Subdistrict fractions
+    frac_s <- extract_class_fracs(r, subdist_sf) |> rename_tmf_fracs()
+    s <- bind_cols(data.frame(year = yr, nm = subdist_sf[[subdist_col]]), frac_s)
+    names(s)[names(s) == "nm"] <- subdist_col
+
+    message("    ✓ Year ", yr)
+    list(district = d, subdistrict = s)
+  })
+
+  list(
+    district    = bind_rows(lapply(results, `[[`, "district")),
+    subdistrict = bind_rows(lapply(results, `[[`, "subdistrict"))
+  )
+}
+
+```
+
+## Load Boundaries
+
+```{r boundaries}
+message("Loading boundaries...")
+
+districts    <- st_read(DISTRICT_SHP,    quiet = TRUE)
+subdistricts <- st_read(SUBDISTRICT_SHP, quiet = TRUE)
+
+message("Districts    : ", nrow(districts),    " | cols: ",
+        paste(names(districts), collapse = ", "))
+message("Subdistricts : ", nrow(subdistricts), " | cols: ",
+        paste(names(subdistricts), collapse = ", "))
+
+# Province boundary (dissolved) — used for crop / mask
+kaltim_boundary <- st_union(districts) |> vect()
+
+# Reference raster: 0.01° grid for district-level TIF snapshots
+ref_r <- make_ref_raster(districts)
+message("Ref raster: res=", round(res(ref_r)[1], 4), "° | ",
+        nrow(ref_r), "×", ncol(ref_r), " cells")
+```
+
+---
+
+## QGIS Symbology Reference - TMF Layers
+
+```{r qgis_table, echo=FALSE}
+qgis_sym <- data.frame(
+  Layer = c(
+    "AnnualChange (class)",
+    "Deforestation Year (DefYear)",
+    "UndisturbedDegraded (class)",
+    "Transition Map (class)",
+    "Forest pct (district raster)",
+    "Cumul. deforestation % (district)"
+  ),
+  Band = c("1", "1", "1", "1", "1", "1"),
+  Type = c(
+    "Categorical (1–6)",
+    "Integer (0, 1982–2025)",
+    "Categorical (1–3)",
+    "Categorical (values TBC)",
+    "Continuous (0–1)",
+    "Continuous (0–1)"
+  ),
+  Render_Type = c(
+    "Paletted/Unique values",
+    "Singleband pseudocolor",
+    "Paletted/Unique values",
+    "Paletted/Unique values",
+    "Singleband pseudocolor",
+    "Singleband pseudocolor"
+  ),
+  Color_Suggestion = c(
+    "1=DarkGreen, 2=Olive, 3=SaddleBrown, 4=LimeGreen, 5=SteelBlue, 6=LightGray",
+    "YlOrRd; Min=1982, Max=2025",
+    "1=DarkGreen, 2=Olive, 3=LightGray",
+    "Run freq() first to identify classes",
+    "RdYlGn; Min=0, Max=1",
+    "Reds; Min=0, Max=0.5"
+  ),
+  Notes = c(
+    "Confirmed classes 0–6 from uploaded tile. Class 0 = background, set as transparent.",
+    "Value 0 = never deforested. Recent deforestation (>2015) appears orange–red.",
+    "Values 1–3 confirmed from uploaded tile. Class semantics: run freq() to verify.",
+    "Only value 60 observed in N10 sample — likely water in that region. Run freq() on Kaltim extent.",
+    "District-level raster (0.01° grid). Use for statistical map only.",
+    "Shows spatial gradient of historical land-use pressure."
+  ),
+  stringsAsFactors = FALSE
+)
+
+knitr::kable(qgis_sym, align = "l", caption = "QGIS Symbology Reference — JRC TMF Layers (Kaltim 2015–2025)") |>
+  kableExtra::kable_styling(bootstrap_options = c("striped", "hover"), full_width = FALSE)
+```
+
+---
+
+## Data Inventory
+
+### Annual Change tiles (GEE exports)
+
+The annual change collection depicts the TMF extent and the related disturbances (deforestation and degradation), and post-disturbances for each year between 1990 and 2025. The timeline allows seeing how the TMF is changing over the past 3 decades
+
+1. Undisturbed tropical moist forest
+2. Degraded tropical moist forest
+3. Deforested land
+4. Forest regrowth
+5. Permanent and seasonal water
+6. Other land cover
+
+```{r inventory_ac}
+tmf_ac_cat <- build_catalog_tmf_ac(TMF_AC_DIR)
+message("Annual Change tiles found: ", nrow(tmf_ac_cat),
+        " (expected ", length(YEARS) * 4L, ")")
+check_tiles(tmf_ac_cat)
+head(tmf_ac_cat)
+```
+
+### Static layer files (JRC direct downloads)
+
+```{r inventory_static}
+# Each static layer should have exactly 2 regional tiles: N0_E110 and N10_E110.
+check_static <- function(pattern, label) {
+  f <- list.files(TMF_STATIC_DIR, pattern = pattern,
+                  full.names = FALSE, ignore.case = TRUE)
+  status <- if (length(f) == 2) "✓" else "⚠"
+  message(status, " ", label, ": ", length(f), " tile(s) — ", paste(f, collapse = ", "))
+}
+
+check_static("JRC_TMF_DeforestationYear.*_(N0|N10)_E110\\.tif$",         "DeforestationYear")
+check_static("JRC_TMF_UndisturbedDegradedForest.*_(N0|N10)_E110\\.tif$", "UndisturbedDegraded")
+check_static("JRC_TMF_TransitionMap_MainClasses.*_(N0|N10)_E110\\.tif$", "TransitionMap")
+```
+
+```{r crs_align}
+# Align district/subdistrict CRS to raster (EPSG:4326 throughout)
+sample_r     <- rast(tmf_ac_cat$path[1])
+ref_crs_tmf  <- crs(sample_r, proj = TRUE)
+message("TMF raster CRS: ", ref_crs_tmf)
+
+dist_tmf    <- st_transform(districts,    ref_crs_tmf)
+subdist_tmf <- st_transform(subdistricts, ref_crs_tmf)
+```
+
+---
+
+## A. Annual Forest Composition
+
+- Source: GEE exports — `JRC_TMF_AnnualChange_{YYYY}_Kaltim_{TILE}_v2025.tif`
+- 4 tiles × 11 years = **44 files**
+- Class codes (confirmed from uploaded tile):
+
+| Value | Class | Broad forest? |
+|-------|-------|:---:|
+| 1 | Undisturbed tropical moist forest | ✓ |
+| 2 | Degraded tropical moist forest | ✓ |
+| 3 | Deforested land | — |
+| 4 | Forest regrowth | ✓ |
+| 5 | Permanent or seasonal water | — |
+| 6 | Other land use | — |
+
+### 1. Inspect class distribution (snapshot year)
+
+```{r mod_a_inspect}
+# Quick frequency check on 2023 tiles before running full extraction.
+files_snap <- tmf_ac_cat |> filter(year == SNAPSHOT_YEAR) |> pull(path)
+r_snap     <- mosaic_tiles(files_snap) |> crop_mask(kaltim_boundary)
+
+freq_snap  <- freq(r_snap)
+message("TMF class freq — Kaltim ", SNAPSHOT_YEAR, ":")
+print(freq_snap)
+# ⚠ Verify class 0 = background (should disappear after mask).
+# If class 0 remains inside Kaltim boundary, it is TMF 'other' — update TMF_CLASSES.
+```
+
+### 2. Extract class fractions per year
+
+```{r mod_a_extract}
+message("Extracting Module A — Annual Forest Composition...")
+mod_a_res <- extract_tmf_annual_dist(
+  cat_df      = tmf_ac_cat,
+  dist_sf     = dist_tmf,
+  # subdist_sf  = subdist_tmf,
+  boundary    = kaltim_boundary,
+  dist_col    = DIST_NAME_COL
+  # subdist_col = SUBDIST_NAME_COL
+)
+message("✓ Module A extraction complete.")
+```
+
+```{r}
+annual_dir = "D:/My_Study/gee-py/kaltim_env_data/TMF_Kaltim_v2025/Annual_change/"
+annual_files <- list.files(
+  annual_dir,
+  pattern    = "JRC_TML_AnnualChg_\\d{4}_Kaltim\\.tif$",
+  full.names = TRUE
+)
+```
+
+
+```{r}
+year_list <- sort(unique(tmf_ac_cat$year))
+message("  Extracting TMF class fracs: ", length(year_list),
+        " years × district levels...")
+
+mod_a_res <- data.frame()
+for(i in 1:length(annual_files)){
+  r <- rast(annual_files[i])
+
+  # District fractions
+  frac_d <- extract_class_fracs(r, districts) |> rename_tmf_fracs()
+  d <- bind_cols(data.frame(year = year_list[i], nm = districts[["nama_kab"]]), frac_d)
+  names(d)[names(d) == "nm"] <- "nama_kab"
+
+  mod_a_res <- bind_rows(mod_a_res, d)
+  message("    ✓ Year ", year_list[i])
+}
+```
+
+
+### 3. Derive composite columns & save
+
+```{r mod_a_save}
+mod_a_dist <- mod_a_res |>
+  arrange(year, !!sym(DIST_NAME_COL)) |>
+  mutate(
+    # Broad forest: undisturbed + degraded + regrowth
+    # Luas keseluruhan hutan
+    tmf_pct_forest_broad  = rowSums(
+      across(c(tmf_pct_undisturbed, tmf_pct_degraded, tmf_pct_regrowth)),
+      na.rm = TRUE),
+    # Strict forest: undisturbed only
+    tmf_pct_forest_strict = tmf_pct_undisturbed,
+    # Degradation ratio: fraction of broad forest that is degraded (not intact)
+    # Fraksi yang sudah terdegradasi. Nilai 0 → hutan sepenuhnya masih undisturbed. Nilai 1 → semua hutan yang tersisa sudah terdegradasi, tidak ada yang masih utuh
+    tmf_degradation_ratio = ifelse(
+      tmf_pct_forest_broad > 0,
+      tmf_pct_degraded / tmf_pct_forest_broad,
+      NA_real_),
+    across(where(is.numeric), \(x) round(x, 5))
+  )
+
+# mod_a_subdist <- mod_a_res$subdistrict |>
+#   arrange(year, !!sym(SUBDIST_NAME_COL)) |>
+#   mutate(
+#     tmf_pct_forest_broad  = rowSums(
+#       across(c(tmf_pct_undisturbed, tmf_pct_degraded, tmf_pct_regrowth)),
+#       na.rm = TRUE),
+#     tmf_pct_forest_strict = tmf_pct_undisturbed,
+#     tmf_degradation_ratio = ifelse(
+#       tmf_pct_forest_broad > 0,
+#       tmf_pct_degraded / tmf_pct_forest_broad,
+#       NA_real_),
+#     across(where(is.numeric), \(x) round(x, 5))
+#   )
+
+dir.create(OUT_CSV, recursive = TRUE, showWarnings = FALSE)
+write_csv(mod_a_dist,    file.path(OUT_CSV, "tmf_a_annual_forest_comp_district.csv"))
+# write_csv(mod_a_subdist, file.path(OUT_CSV, "tmf_a_forest_comp_subdistrict.csv"))
+
+message("tmf_a_forest_comp_district.csv    : ", nrow(mod_a_dist),    " rows")
+# message("tmf_a_forest_comp_subdistrict.csv : ", nrow(mod_a_subdist), " rows")
+# Expected: 11 × n_districts  and  11 × n_subdistricts
+```
+
+### 4. Visualisation - stacked area (province mean)
+
+```{r mod_a_stacked}
+mod_a_prov <- mod_a_dist |>
+  group_by(year) |>
+  summarise(across(starts_with("tmf_pct_") & !contains("forest") & !contains("degr"),
+                   \(x) mean(x, na.rm = TRUE)),
+            .groups = "drop")
+
+mod_a_long <- mod_a_prov |>
+  pivot_longer(starts_with("tmf_pct_"), names_to = "class", values_to = "fraction") |>
+  mutate(class = factor(class,
+    levels = paste0("tmf_pct_", c("undisturbed","degraded","regrowth",
+                                   "deforested","water","other")),
+    labels = c("Undisturbed","Degraded","Regrowth","Deforested","Water","Other")))
+
+ggplot(mod_a_long, aes(x = year, y = fraction, fill = class)) +
+  geom_area(position = "stack", alpha = 0.85) +
+  scale_fill_manual(
+    values = c(Undisturbed="#1a7d3b", Degraded="#9acd32",
+               Regrowth="#66c2a5", Deforested="#8b4513",
+               Water="#4682b4", Other="#d3d3d3"),
+    name = "TMF class"
+  ) +
+  scale_x_continuous(breaks = YEARS, minor_breaks = NULL) +
+  scale_y_continuous(labels = percent_format()) +
+  labs(title    = "TMF Annual Land-Cover Composition - East Kalimantan",
+       subtitle = "Province-mean proportions 2015–2025 (district area-weighted)",
+       x = NULL, y = "Fraction of district area") +
+  theme_minimal(base_size = 12) +
+  theme(legend.position   = "right",
+        panel.grid.minor  = element_blank(),
+        plot.title        = element_text(face = "bold"))
+```
+
+### 5. Heatmap - undisturbed forest % by district
+
+```{r mod_a_heatmap}
+ggplot(mod_a_dist,
+       aes(x = factor(year), y = .data[[DIST_NAME_COL]],
+           fill = tmf_pct_undisturbed)) +
+  geom_tile(color = "white", linewidth = 0.4) +
+  scale_fill_distiller(
+    palette = "RdYlGn", direction = 1,
+    labels  = percent_format(),
+    name    = "% undisturbed"
+  ) +
+  labs(title = "TMF Undisturbed Forest — District × Year",
+       x = NULL, y = NULL) +
+  theme_minimal(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1),
+        plot.title  = element_text(face = "bold"))
+```
+
+### 6. IKN district comparison
+
+```{r mod_a_ikn}
+mod_a_dist |>
+  mutate(group = ifelse(.data[[DIST_NAME_COL]] %in% IKN_DISTRICTS,
+                        "IKN Core Districts", "Other Districts")) |>
+  group_by(year, group) |>
+  summarise(tmf_pct_forest_broad = mean(tmf_pct_forest_broad, na.rm = TRUE),
+            .groups = "drop") |>
+  ggplot(aes(x = year, y = tmf_pct_forest_broad, color = group)) +
+  geom_line(linewidth = 1) + geom_point(size = 2.5) +
+  scale_color_manual(
+    values = c("IKN Core Districts" = "#d6604d", "Other Districts" = "#4393c3")) +
+  scale_y_continuous(labels = percent_format()) +
+  labs(title    = "Broad Forest Cover: IKN Core vs. Other Kaltim Districts",
+       subtitle = "Undisturbed + Degraded + Regrowth — 2015–2025",
+       x = "Year", y = "Fraction of district area", color = NULL) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "top", plot.title = element_text(face = "bold"))
+```
+
+---
+
+## B. Deforestation Year
+
+- Source: JRC direct download — two regional tiles mosaicked
+  `JRC_TMF_DeforestationYear_INT_1982_2025_v1_ASI_*_{N0|N10}_E110.tif`
+- Band: uint16; value = year of deforestation (1982–2025); **0 = never deforested**
+  (confirmed from sample of uploaded tile — 0 is not NA, it is a valid class)
+
+### 1. Load and inspect
+
+```{r mod_b_load}
+message("Loading DeforestationYear raster...")
+r_def <- load_static_tmf(
+  dir           = TMF_STATIC_DIR,
+  layer_pattern = "JRC_TMF_DeforestationYear_INT.*_(N0|N10)_E110\\.tif$",
+  boundary      = kaltim_boundary
+)
+
+# Quick frequency histogram: verify 0 = never deforested and year range
+def_freq <- freq(r_def, digits = 0)
+message("DefYear Kaltim: ", nrow(def_freq), " unique values")
+message("  Non-zero range: ",
+        min(def_freq$value[def_freq$value > 0], na.rm = TRUE), " – ",
+        max(def_freq$value, na.rm = TRUE))
+# ⚠ If you see values outside 1982–2025, investigate before proceeding.
+```
+
+### 2. Extract per-year deforestation fractions
+
+```{r mod_b_extract}
+message("Extracting Module B — Deforestation Year (district level)...")
+
+# fun = "frac" returns one column per unique raster value:
+# frac_0 (never deforested), frac_1982, ..., frac_2025
+defyear_fracs_d <- exact_extract(r_def, dist_tmf, fun = "frac", progress = FALSE)
+defyear_fracs_d <- bind_cols(
+  data.frame(nm = dist_tmf[[DIST_NAME_COL]]),
+  defyear_fracs_d
+) |> rename(!!DIST_NAME_COL := nm)
+
+# ── Pre-2015 historical deforestation ─────────────────────────────────────────
+hist_yr_cols <- grep(
+  paste0("^frac_(", paste(1982:(YEAR_START - 1), collapse = "|"), ")$"),
+  names(defyear_fracs_d), value = TRUE
+)
+defyear_fracs_d$tmf_hist_def_pct_pre2015 <-
+  rowSums(defyear_fracs_d[, hist_yr_cols, drop = FALSE], na.rm = TRUE)
+
+# ── Annual deforestation fraction for each study year ─────────────────────────
+# Columns frac_2015 … frac_2025
+annual_yr_cols <- paste0("frac_", YEARS)
+missing_yr     <- setdiff(annual_yr_cols, names(defyear_fracs_d))
+if (length(missing_yr) > 0)
+  warning("Missing year columns (no deforestation in that year): ",
+          paste(missing_yr, collapse = ", "))
+
+# ── Reshape to long format ────────────────────────────────────────────────────
+present_annual_cols <- intersect(annual_yr_cols, names(defyear_fracs_d))
+
+mod_b_dist <- defyear_fracs_d |>
+  select(all_of(c(DIST_NAME_COL, "tmf_hist_def_pct_pre2015",
+                  present_annual_cols))) |>
+  pivot_longer(
+    cols      = all_of(present_annual_cols),
+    names_to  = "year",
+    values_to = "tmf_annual_def_pct"
+  ) |>
+  mutate(year = as.integer(sub("frac_", "", year))) |>
+  # For years absent from the raster (no deforestation), fill with 0
+  complete(!!sym(DIST_NAME_COL), year = YEARS,
+           fill = list(tmf_annual_def_pct = 0)) |>
+  arrange(!!sym(DIST_NAME_COL), year) |>
+  group_by(!!sym(DIST_NAME_COL)) |>
+  mutate(
+    # Fill hist column for all rows (it's per-district, not per-year)
+    tmf_hist_def_pct_pre2015 = first(tmf_hist_def_pct_pre2015),
+    # Cumulative deforestation through each year (includes pre-2015 history)
+    tmf_cumul_def_pct        = tmf_hist_def_pct_pre2015 + cumsum(tmf_annual_def_pct)
+  ) |>
+  ungroup() |>
+  mutate(across(where(is.numeric), \(x) round(x, 6)))
+
+# ── Area-weighted median deforestation year ───────────────────────────────────
+# Single call using custom summary function — computes once per district
+median_def_yr_d <- exact_extract(r_def, dist_tmf,
+  fun = function(values, coverage) {
+    is_def <- !is.na(values) & values > 0
+    if (!any(is_def)) return(NA_real_)
+    v <- values[is_def]; c <- coverage[is_def]
+    ord     <- order(v)
+    wt_cum  <- cumsum(c[ord]) / sum(c)
+    as.numeric(v[ord][which(wt_cum >= 0.5)[1]])
+  },
+  progress = FALSE
+)
+
+mod_b_dist <- mod_b_dist |>
+  left_join(
+    data.frame(nm = dist_tmf[[DIST_NAME_COL]],
+               tmf_median_def_year = median_def_yr_d) |>
+      rename(!!DIST_NAME_COL := nm),
+    by = DIST_NAME_COL
+  )
+
+message("✓ Module B extraction complete.")
+```
+
+### 3. Save
+
+```{r mod_b_save}
+write_csv(mod_b_dist, file.path(OUT_CSV, "tmf_b_defo_year_district.csv"))
+message("tmf_b_defo_year_district.csv : ", nrow(mod_b_dist), " rows")
+# Expected: 11 × n_districts
+```
+
+### 4. Visualisation - annual deforestation heatmap
+
+```{r mod_b_heatmap}
+ggplot(mod_b_dist,
+       aes(x = factor(year), y = .data[[DIST_NAME_COL]],
+           fill = tmf_annual_def_pct * 100)) +
+  geom_tile(color = "white", linewidth = 0.4) +
+  scale_fill_distiller(
+    palette = "Reds", direction = 1,
+    name    = "% of district\ndeforested"
+  ) +
+  labs(title    = "Annual Deforestation Fraction — District × Year",
+       subtitle = "From JRC TMF DeforestationYear raster",
+       x = NULL, y = NULL) +
+  theme_minimal(base_size = 11) +
+  theme(axis.text.x = element_text(angle = 45, hjust = 1),
+        plot.title  = element_text(face = "bold"))
+```
+
+---
+
+## C. Annual Forest Change
+
+Derived entirely from Module A outputs — no additional rasters required.
+
+```{r mod_c}
+mod_c_dist <- mod_a_dist |>
+  arrange(!!sym(DIST_NAME_COL), year) |>
+  group_by(!!sym(DIST_NAME_COL)) |>
+  mutate(
+    # Year-over-year change in broad forest fraction
+    tmf_delta_forest_broad  = tmf_pct_forest_broad  - lag(tmf_pct_forest_broad),
+    # Year-over-year change in undisturbed fraction
+    tmf_delta_undisturbed   = tmf_pct_undisturbed   - lag(tmf_pct_undisturbed),
+    # Year-over-year change in deforested fraction (land cleared this year)
+    tmf_delta_deforested    = tmf_pct_deforested    - lag(tmf_pct_deforested),
+    # Annual change rate: change relative to prior-year broad forest extent
+    tmf_annual_change_rate  = ifelse(
+      lag(tmf_pct_forest_broad) > 0,
+      tmf_delta_forest_broad / lag(tmf_pct_forest_broad),
+      NA_real_),
+    across(where(is.numeric), \(x) round(x, 6))
+  ) |>
+  ungroup()
+head(mod_c_dist)
+```
+
+
+```{r mod_c_save}
+write_csv(mod_c_dist, file.path(OUT_CSV, "tmf_c_forest_change_district.csv"))
+message("tmf_c_forest_change_district.csv : ", nrow(mod_c_dist), " rows")
+```
+
+```{r mod_c_plot}
+mod_c_dist |>
+  group_by(year) |>
+  summarise(delta_mean = mean(tmf_delta_forest_broad, na.rm = TRUE),
+            .groups = "drop") |>
+  filter(!is.na(delta_mean)) |>
+  ggplot(aes(x = year, y = delta_mean * 100)) +
+  geom_col(aes(fill = delta_mean > 0), show.legend = FALSE) +
+  geom_hline(yintercept = 0, linewidth = 0.5) +
+  scale_fill_manual(values = c("TRUE" = "#2ca25f", "FALSE" = "#de2d26")) +
+  scale_x_continuous(breaks = YEARS) +
+  labs(title    = "Mean Annual Change in Broad Forest Cover — Kaltim",
+       subtitle = "Province mean; positive = net gain, negative = net loss",
+       x = "Year", y = "Δ fraction of district area (%)") +
+  theme_minimal(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"))
+```
+
+---
+
+## D. Forest Stability Index
+
+Computes the fraction of years (2015–2025) each pixel was classified as
+broad forest. District mean = mean per-pixel stability.
+
+> **Memory note:** Stacking 11 × 30 m Kaltim rasters requires ~6 GB.
+> With `STAB_AGG_FACTOR = 8L` (240 m), RAM drops to ~90 MB.
+> Set `STAB_AGG_FACTOR <- 1L` only if you have ≥ 16 GB free RAM.
+
+```{r mod_d_compute}
+message("Computing Module D — Forest Stability Index (agg_factor = ",
+        STAB_AGG_FACTOR, "L)...")
+
+# Accumulate binary forest presence year by year (avoids full stack in RAM)
+stab_sum <- NULL
+
+for (yr in YEARS) {
+  files_yr <- tmf_ac_cat |> filter(year == yr) |> pull(path)
+  r_yr     <- mosaic_tiles(files_yr) |> crop_mask(kaltim_boundary)
+  r_bin    <- ifel(r_yr %in% FOREST_CLASSES, 1L, ifel(is.na(r_yr), NA_integer_, 0L))
+
+  if (is.null(stab_sum)) {
+    stab_sum <- r_bin
+  } else {
+    stab_sum <- stab_sum + r_bin
+  }
+  message("  Accumulated year ", yr)
+  writeRaster(stab_sum, 
+                file.path(paste0("D:/My_Study/gee-py/kaltim_env_data/TMF_Kaltim_v2025/Static/TMF_Forest_Stability_Index_", yr, "_Kaltim.tif")),
+                overwrite = TRUE, gdal = c("COMPRESS=LZW"))
+}
+
+# Fraction of years as forest (0 = never forest, 1 = always forest)
+stab_r <- stab_sum / length(YEARS)
+
+# Aggregate to reduce resolution for extraction
+if (STAB_AGG_FACTOR > 1L) {
+  stab_r_agg <- aggregate(stab_r, fact = STAB_AGG_FACTOR, fun = "mean", na.rm = TRUE)
+  message("  Aggregated: ", round(res(stab_r)[1] * 111320), " m → ",
+          round(res(stab_r_agg)[1] * 111320), " m resolution")
+} else {
+  stab_r_agg <- stab_r
+}
+
+message("✓ Stability raster ready.")
+```
+
+```{r mod_d_extract}
+mod_d_dist <- data.frame(
+  nm                    = dist_tmf[[DIST_NAME_COL]],
+  tmf_stability_index   = extract_stats(stab_r_agg, dist_tmf),
+  tmf_pct_stable_forest = extract_stats(
+    ifel(stab_r_agg == 1, 1, 0), dist_tmf)   # fraction always-forest pixels
+) |>
+  rename(!!DIST_NAME_COL := nm) |>
+  mutate(across(where(is.numeric), \(x) round(x, 5)))
+```
+
+
+```{r mod_d_save}
+write_csv(mod_d_dist, file.path(OUT_CSV, "tmf_d_stability_district.csv"))
+message("tmf_d_stability_district.csv : ", nrow(mod_d_dist), " rows")
+```
+
+```{r mod_d_plot}
+mod_d_dist |>
+  arrange(tmf_stability_index) |>
+  mutate(!!DIST_NAME_COL := factor(.data[[DIST_NAME_COL]],
+                                   levels = .data[[DIST_NAME_COL]])) |>
+  ggplot(aes(x = tmf_stability_index,
+             y = .data[[DIST_NAME_COL]],
+             fill = .data[[DIST_NAME_COL]] %in% IKN_DISTRICTS)) +
+  geom_col(show.legend = FALSE) +
+  scale_fill_manual(values = c("TRUE" = "#d6604d", "FALSE" = "#4393c3")) +
+  scale_x_continuous(labels = percent_format()) +
+  labs(title    = "Forest Stability Index by District",
+       subtitle = paste0("Mean fraction of 2015–2025 years classified as broad forest",
+                         " (res: ", STAB_AGG_FACTOR * 30, " m)"),
+       x = "Forest Stability Index (0 = never, 1 = always forest)",
+       y = NULL) +
+  theme_minimal(base_size = 12) +
+  theme(plot.title = element_text(face = "bold"))
+```
+
+---
+
+## E. Forest Fragmentation
+
+Uses `landscapemetrics` on the snapshot year (`SNAPSHOT_YEAR`) binary forest raster.
+Aggregated to `FRAG_AGG_FACTOR × 30 m` before metric computation.
+
+> **Verify before running:** call `list_lsm()` to confirm function names match your
+> installed `landscapemetrics` version.
+
+```{r mod_e_prep}
+message("Preparing Module E — Forest Fragmentation (year=", SNAPSHOT_YEAR,
+        ", agg_factor=", FRAG_AGG_FACTOR, "L)...")
+
+files_snap <- tmf_ac_cat |> filter(year == SNAPSHOT_YEAR) |> pull(path)
+r_snap_raw <- mosaic_tiles(files_snap) |> crop_mask(kaltim_boundary)
+r_frag_bin <- ifel(r_snap_raw %in% FOREST_CLASSES, 1L, 0L)
+
+if (FRAG_AGG_FACTOR > 1L) {
+  r_frag_agg <- aggregate(r_frag_bin, fact = FRAG_AGG_FACTOR, fun = "modal",
+                           na.rm = TRUE)
+} else {
+  r_frag_agg <- r_frag_bin
+}
+
+message("  Fragmentation raster: ", round(res(r_frag_agg)[1] * 111320), " m resolution")
+```
+
+```{r mod_e_extract}
+# Per-district fragmentation: crop/mask raster to each district polygon,
+# then compute class-level metrics for class 1 (forest).
+safe_lsm <- function(r_district) {
+  tryCatch(
+    list(
+      np  = lsm_c_np(r_district)   |> filter(class == 1) |> pull(value),
+      pd  = lsm_c_pd(r_district)   |> filter(class == 1) |> pull(value),
+      ed  = lsm_c_ed(r_district)   |> filter(class == 1) |> pull(value),
+      mpa = lsm_c_area_mn(r_district) |> filter(class == 1) |> pull(value),
+      lpi = lsm_c_lpi(r_district)  |> filter(class == 1) |> pull(value),
+      ai  = lsm_c_ai(r_district)   |> filter(class == 1) |> pull(value)
+    ),
+    error = function(e) list(np=NA, pd=NA, ed=NA, mpa=NA, lpi=NA, ai=NA)
+  )
+}
+
+message("Running Module E — Forest Fragmentation (annual 2015–2025)...")
+# res_label <- if (FRAG_AGG_FACTOR > 1L) FRAG_AGG_FACTOR * 30L else 30L
+#  (explisit 30m):
+res_label <- 30L
+dist_lsm <- st_transform(districts, st_crs(kaltim_utm))
+mod_e_list <- lapply(YEARS, function(yr) {
+
+   # ── Baca raster binary yang sudah disimpan ────────────────────────────────
+  tif_path <- file.path(OUT_TIF, "tmf_fragmentation",
+                         paste0("TMF_forest_binary_", res_label, "m_", yr, ".tif"))
+
+  if (!file.exists(tif_path)) {
+    warning("File tidak ditemukan, skip year ", yr, ": ", basename(tif_path))
+    return(NULL)
+  }
+  r_frag_agg <- rast(tif_path)
+  r_frag_agg <- project(r_frag_agg, utm_crs, method = "near")  # ensure CRS matches district polygons
+
+  # ── Ekstrak metrik per kabupaten ──────────────────────────────────────────
+  dist_rows <- lapply(seq_len(nrow(dist_lsm)), function(i) {
+    poly_i <- dist_lsm[i, ]
+    r_i    <- tryCatch(crop(r_frag_agg, poly_i, mask = TRUE),
+                       error = function(e) NULL)
+    if (is.null(r_i)) return(NULL)
+
+    m <- safe_lsm(r_i)
+    data.frame(
+      nm                      = dist_lsm[[DIST_NAME_COL]][i],
+      year                    = yr,
+      frag_n_patches          = m$np,
+      frag_patch_density_mha  = m$pd,
+      frag_edge_density_mha   = m$ed,
+      frag_mean_patch_area_ha = m$mpa,
+      frag_lpi                = m$lpi,
+      frag_aggregation_idx    = m$ai
+    )
+  })
+
+  message("  ✓ Year ", yr)
+  bind_rows(dist_rows)
+})
+
+# message("Running fragmentation metrics per district...")
+frag_list <- lapply(seq_len(nrow(dist_tmf)), function(i) {
+  poly_i <- vect(dist_tmf[i, ])
+  r_i    <- tryCatch(crop(r_frag_agg, poly_i, mask = TRUE),
+                     error = function(e) NULL)
+  if (is.null(r_i)) return(NULL)
+
+  m <- safe_lsm(r_i)
+  data.frame(
+    nm              = dist_tmf[[DIST_NAME_COL]][i],
+    frag_n_patches  = m$np,
+    frag_patch_density_mha = m$pd,
+    frag_edge_density_mha  = m$ed,
+    frag_mean_patch_area_ha = m$mpa,
+    frag_lpi        = m$lpi,
+    frag_aggregation_idx = m$ai
+  )
+})
+
+mod_e_dist <- bind_rows(mod_e_list ) |>
+  rename(!!DIST_NAME_COL := nm) |>
+  mutate(
+    # year = SNAPSHOT_YEAR,
+    across(where(is.numeric), \(x) round(x, 4))
+  )
+
+write_csv(mod_e_dist, file.path(OUT_CSV, "tmf_e_fragmentation_district.csv"))
+message("✓ tmf_e_fragmentation_district.csv : ", nrow(mod_e_dist), " rows")
+```
+
+---
+
+## F. UndisturbedDegraded Forest Baseline
+
+- Source: JRC direct download — two regional tiles mosaicked
+  `JRC_TMF_UndisturbedDegradedForest_v1_1982_2025_ASI_*_{N0|N10}_E110.tif`
+- Band: uint8; values 1, 2, 3 confirmed from uploaded tile
+- Semantics of classes 1–3:
+
+> **⚠ VERIFY:** Run `freq(r_udg)` below and cross-reference against the JRC TMF
+> v1_2025 technical documentation. Likely: 1 = undisturbed, 2 = degraded,
+> 3 = non-forest / deforested. Do not use Module F results until confirmed.
+
+```{r mod_f_load}
+message("Loading UndisturbedDegraded raster...")
+r_udg <- load_static_tmf(
+  dir           = TMF_STATIC_DIR,
+  layer_pattern = "JRC_TMF_UndisturbedDegradedForest.*_(N0|N10)_E110\\.tif$",
+  boundary      = kaltim_boundary
+)
+
+# Inspect class distribution within Kaltim
+udg_freq <- freq(r_udg)
+message("UndistDeg Kaltim class frequency:")
+print(udg_freq)
+```
+
+```{r mod_f_extract}
+# Set 0 → NA if present (background outside study area)
+r_udg_clean <- classify(r_udg, matrix(c(0, NA), nrow = 1))
+
+# Extract class fractions (frac_1, frac_2, frac_3)
+fracs_f_d <- exact_extract(r_udg_clean, dist_tmf, fun = "frac", progress = FALSE)
+
+# Rename columns — ⚠ adjust labels once you have confirmed class semantics
+col_map_f <- c(
+  frac_1 = "tmf_udg_pct_undisturbed",   # ⚠ tentative
+  frac_2 = "tmf_udg_pct_degraded",      # ⚠ tentative
+  frac_3 = "tmf_udg_pct_nonforest"      # ⚠ tentative — may be deforested land
+)
+present_f <- intersect(names(col_map_f), names(fracs_f_d))
+fracs_f_d <- rename(fracs_f_d, !!!setNames(names(col_map_f[present_f]),
+                                             col_map_f[present_f]))
+
+mod_f_dist <- bind_cols(
+  data.frame(nm = dist_tmf[[DIST_NAME_COL]]),
+  fracs_f_d
+) |>
+  rename(!!DIST_NAME_COL := nm) |>
+  mutate(across(where(is.numeric), \(x) round(x, 5)))
+
+write_csv(mod_f_dist, file.path(OUT_CSV, "tmf_f_undist_deg_district.csv"))
+message("✓ tmf_f_undist_deg_district.csv : ", nrow(mod_f_dist), " rows")
+```
+
+---
+
+## G. Landscape Transitions
+
+- Source: JRC direct download — two regional tiles mosaicked
+  `JRC_TMF_TransitionMap_MainClasses_v1_1982_2025_ASI_*_{N0|N10}_E110.tif`
+- Band: uint8; class system covers full 1982–2025 trajectory per pixel
+
+> **⚠ VERIFY:** Module G class codes are uncertain. A sample from the N10_E110
+> tile returned only value 60 (likely water or ocean in that northern region).
+> After loading below, run `freq(r_trans)` on the Kaltim extent to list all
+> classes present, then cross-reference against the JRC TMF User Guide
+> (Table of Transition Map class codes). Module G results are **placeholder
+> only** until class codes are confirmed.
+
+```{r mod_g_load}
+message("Loading TransitionMap raster...")
+r_trans <- load_static_tmf(
+  dir           = TMF_STATIC_DIR,
+  layer_pattern = "JRC_TMF_TransitionMap_MainClasses.*_(N0|N10)_E110\\.tif$",
+  boundary      = kaltim_boundary
+)
+
+# REQUIRED: inspect classes within Kaltim extent before interpreting
+trans_freq <- freq(r_trans)
+message("TransitionMap Kaltim class frequency:")
+print(trans_freq)
+# ⚠ Note the class values above, then verify against JRC TMF documentation.
+```
+
+```{r mod_g_extract}
+# Set 0 → NA if present
+r_trans_clean <- classify(r_trans, matrix(c(0, NA), nrow = 1))
+
+# Extract class fractions — column names will be frac_{class_value}
+fracs_g_d <- exact_extract(r_trans_clean, dist_tmf, fun = "frac", progress = FALSE)
+fracs_g_d <- bind_cols(
+  data.frame(nm = dist_tmf[[DIST_NAME_COL]]),
+  fracs_g_d
+) |>
+  rename(!!DIST_NAME_COL := nm) |>
+  mutate(across(where(is.numeric), \(x) round(x, 5)))
+
+# ⚠ Rename columns to meaningful names ONLY after confirming class codes with freq() above.
+# Example (adjust values to match your freq() output):
+# rename(
+#   tmf_trans_pct_stable_forest = frac_10,
+#   tmf_trans_pct_defor_no_rec  = frac_30,
+#   ...
+# )
+
+write_csv(fracs_g_d, file.path(OUT_CSV, "tmf_g_transitions_district.csv"))
+message("✓ tmf_g_transitions_district.csv : ", nrow(fracs_g_d), " rows")
+message("  Columns: ", paste(names(fracs_g_d), collapse = ", "))
+```
+
+---
+
+## Ecological Indicators
+
+Derived from Module A and B outputs — no additional rasters required.
+
+```{r eco_indicators}
+# ── Join Module A and B for indicator computation ─────────────────────────────
+eco_base <- mod_a_dist |>
+  left_join(mod_b_dist |>
+              select(all_of(c(DIST_NAME_COL, "year",
+                              "tmf_hist_def_pct_pre2015",
+                              "tmf_annual_def_pct",
+                              "tmf_cumul_def_pct"))),
+            by = c(DIST_NAME_COL, "year")) |>
+  left_join(mod_d_dist |> select(all_of(c(DIST_NAME_COL, "tmf_stability_index"))),
+            by = DIST_NAME_COL)
+
+eco_indicators <- eco_base |>
+  mutate(
+    # Deforestation pressure: current annual loss rate (from DefYear counts)
+    indic_def_pressure_rel = ifelse(
+      tmf_pct_forest_broad > 0,
+      tmf_annual_def_pct / tmf_pct_forest_broad,
+      NA_real_),
+
+    # Forest integrity: proportion of broad forest that remains undisturbed
+    indic_forest_integrity  = ifelse(
+      tmf_pct_forest_broad > 0,
+      tmf_pct_undisturbed / tmf_pct_forest_broad,
+      NA_real_),
+
+    # Habitat stability: 11-year stability index (static, repeated across years)
+    # indic_habitat_instability = 1 - tmf_stability_index,
+
+    # Forest disturbance: proportion of broad forest that is degraded
+    indic_forest_disturbance = ifelse(
+      tmf_pct_forest_broad > 0,
+      tmf_pct_degraded / tmf_pct_forest_broad,
+      NA_real_),
+
+    # Landscape heterogeneity: 1 - dominance of the single largest class
+    indic_landscape_heterogeneity = 1 - pmax(
+      tmf_pct_undisturbed, tmf_pct_degraded, tmf_pct_deforested,
+      tmf_pct_regrowth,    tmf_pct_water,    tmf_pct_other,
+      na.rm = TRUE),
+
+    across(starts_with("indic_"), \(x) round(x, 5))
+  ) |>
+  dplyr::select(all_of(c(DIST_NAME_COL, "year")), starts_with("indic_"))
+
+write_csv(eco_indicators, file.path(OUT_CSV, "tmf_eco_indicators_district.csv"))
+message("✓ tmf_eco_indicators_district.csv : ", nrow(eco_indicators), " rows")
+```
+
+---
+
+## District Panel Assembly
+
+Joins all modules on `(nama_kab, year)` to produce a single wide panel.
+Static Module D, E, F, G covariates are repeated across years.
+
+```{r panel_assembly}
+# Module E and F are static (no year dimension) — join by district only
+mod_f_static <- mod_f_dist
+
+tmf_panel <- mod_a_dist |>
+  left_join(mod_b_dist,        by = c(DIST_NAME_COL, "year")) |>
+  left_join(mod_c_dist |>
+              dplyr::select(all_of(c(DIST_NAME_COL, "year",
+                              "tmf_delta_forest_broad",
+                              "tmf_delta_undisturbed",
+                              "tmf_annual_change_rate"))),
+            by = c(DIST_NAME_COL, "year")) |>
+  left_join(mod_d_dist,        by = DIST_NAME_COL) |>
+  left_join(mod_e_dist,      by = c(DIST_NAME_COL, "year")) |>
+  left_join(mod_f_static,      by = DIST_NAME_COL) |>
+  left_join(eco_indicators,    by = c(DIST_NAME_COL, "year")) |>
+  arrange(!!sym(DIST_NAME_COL), year)
+
+message("Panel dimensions: ", nrow(tmf_panel), " rows × ", ncol(tmf_panel), " cols")
+message("Columns: ", paste(names(tmf_panel), collapse = ", "))
+
+write_csv(tmf_panel, file.path(OUT_CSV, "tmf_final_district_panel.csv"))
+message("✓ tmf_district_panel.csv : ", nrow(tmf_panel), " rows")
+# Expected: 11 × n_districts
+```
+
+---
+
+## Snapshot Export - 2023
+
+Key TMF covariates rasterized at 0.01° (`REF_RES_DEG`) (~1.1 km) for QGIS visualization.
+
+```{r snapshot_dirs}
+dir.create(OUT_TIF, recursive = TRUE, showWarnings = FALSE)
+message("── Snapshot output: year ", SNAPSHOT_YEAR)
+```
+
+```{r snapshot_tifs}
+snap_df <- tmf_panel |> filter(year == SNAPSHOT_YEAR)
+
+save_as_tif(
+  value_df     = snap_df,
+  value_col    = "tmf_pct_undisturbed",
+  districts_sf = districts,
+  ref_raster   = ref_r,
+  out_path     = file.path(OUT_TIF, paste0("snapshot_TMF_undisturbed_", SNAPSHOT_YEAR, ".tif"))
+)
+
+save_as_tif(
+  value_df     = snap_df,
+  value_col    = "tmf_pct_forest_broad",
+  districts_sf = districts,
+  ref_raster   = ref_r,
+  out_path     = file.path(OUT_TIF, paste0("snapshot_TMF_forest_broad_", SNAPSHOT_YEAR, ".tif"))
+)
+
+save_as_tif(
+  value_df     = snap_df,
+  value_col    = "tmf_cumul_def_pct",
+  districts_sf = districts,
+  ref_raster   = ref_r,
+  out_path     = file.path(OUT_TIF, paste0("snapshot_TMF_cumul_def_", SNAPSHOT_YEAR, ".tif"))
+)
+
+save_as_tif(
+  value_df     = snap_df,
+  value_col    = "tmf_degradation_ratio",
+  districts_sf = districts,
+  ref_raster   = ref_r,
+  out_path     = file.path(OUT_TIF, paste0("snapshot_TMF_degradation_ratio_", SNAPSHOT_YEAR, ".tif"))
+)
+
+save_as_tif(
+  value_df     = mod_d_dist,
+  value_col    = "tmf_stability_index",
+  districts_sf = districts,
+  ref_raster   = ref_r,
+  out_path     = file.path(OUT_TIF, "snapshot_TMF_stability_index.tif")
+)
+```
+
+```{r snapshot_audit}
+snap_files <- list.files(OUT_TIF, pattern = "^snapshot_TMF.*\\.tif$", full.names = TRUE)
+snap_check <- data.frame(
+  file    = basename(snap_files),
+  size_kb = round(file.size(snap_files) / 1024, 1)
+) |> mutate(status = ifelse(size_kb > 0, "OK", "EMPTY ⚠"))
+print(snap_check, row.names = FALSE)
+```
+
+---
+
+## Append to covariates.RDS
+
+Joins long-run district means (2015–2025) and key static covariates.
+
+```{r save_rds}
+existing_rds <- file.path(OUT_RDS, "covariates.RDS")
+
+if (!file.exists(existing_rds)) {
+  message("covariates.RDS not found — run 01_extract_rst.qmd first.")
+} else {
+  covariate_shp <- readRDS(existing_rds)
+
+  # ── Long-run annual means (2015–2025) ────────────────────────────────────────
+  tmf_mean_kab <- tmf_panel |>
+    group_by(!!sym(DIST_NAME_COL)) |>
+    summarise(
+      tmf_pct_undisturbed_mean = mean(tmf_pct_undisturbed, na.rm = TRUE),
+      tmf_pct_degraded_mean    = mean(tmf_pct_degraded,    na.rm = TRUE),
+      tmf_pct_deforested_mean  = mean(tmf_pct_deforested,  na.rm = TRUE),
+      tmf_pct_forest_broad_mean = mean(tmf_pct_forest_broad, na.rm = TRUE),
+      tmf_annual_def_pct_mean  = mean(tmf_annual_def_pct,  na.rm = TRUE),
+      .groups = "drop"
+    )
+
+  # ── Static covariates ─────────────────────────────────────────────────────────
+  tmf_static_kab <- mod_d_dist |>
+    dplyr::select(all_of(c(DIST_NAME_COL, "tmf_stability_index", "tmf_pct_stable_forest"))) |>
+    left_join(
+      mod_b_dist |> filter(year == YEAR_END) |>
+        dplyr::select(all_of(c(DIST_NAME_COL,
+                        "tmf_hist_def_pct_pre2015",
+                        "tmf_cumul_def_pct",
+                        "tmf_median_def_year"))),
+      by = DIST_NAME_COL
+    )
+
+  # ── Drop any previous TMF columns before re-joining ──────────────────────────
+  prev_tmf_cols <- grep("^tmf_", names(covariate_shp), value = TRUE)
+  if (length(prev_tmf_cols) > 0) {
+    covariate_shp <- covariate_shp |> select(-all_of(prev_tmf_cols))
+    message("Removed ", length(prev_tmf_cols), " previous TMF columns.")
+  }
+
+  covariate_shp <- covariate_shp |>
+    left_join(tmf_mean_kab,   by = setNames(DIST_NAME_COL, "nama_kab")) |>
+    left_join(tmf_static_kab, by = setNames(DIST_NAME_COL, "nama_kab"))
+
+  saveRDS(covariate_shp, existing_rds)
+  message("✓ covariates.RDS updated.")
+  message("  TMF columns added: ",
+          paste(c(names(tmf_mean_kab)[-1], names(tmf_static_kab)[-1]),
+                collapse = ", "))
+  message("  All columns: ", paste(names(covariate_shp), collapse = ", "))
+}
+```
+
+## Save to .CSV
+
+```{r save_csv}
+existing_csv <- file.path(OUT_CSV, "covariates.csv")
+
+if (!file.exists(existing_csv)) {
+  message("covariates.csv not found — run 01_extract_rst.qmd first.")
+} else {
+  covariate_csv <- read_csv(existing_csv, show_col_types = FALSE)
+
+  # Remove prior TMF columns if present
+  prev_tmf_cols_csv <- grep("^tmf_", names(covariate_csv), value = TRUE)
+  if (length(prev_tmf_cols_csv) > 0)
+    covariate_csv <- covariate_csv |> select(-all_of(prev_tmf_cols_csv))
+
+  covariate_csv <- covariate_csv |>
+    left_join(tmf_panel, by = c("year", "nama_kab" = DIST_NAME_COL))
+
+  write_csv(covariate_csv, existing_csv)
+  message("✓ covariates.csv updated.")
+  message("  All columns: ", paste(names(covariate_csv), collapse = ", "))
+}
+```

@@ -1,0 +1,166 @@
+# Outcome Exploration: Malaria & Dengue
+
+
+This chapter prepares the aligned master panel (including the verified spatial adjacency graph) and explores the epidemiological characteristics of monthly **Malaria** (`malaria_cases`) and **Dengue** (`dengue_cases`) counts across the 10 districts/cities of East Kalimantan from 2015 to 2024 using `GHRexplore`.
+
+```{r setup-ch1}
+source("R/00_setup_and_prep.R")
+source("R/01_eda_helpers.R")
+
+if (file.exists("outputs/data/master_panel.rds")) {
+  master <- readRDS("outputs/data/master_panel.rds")
+} else {
+  master <- prepare_master_data(save_outputs = TRUE)
+}
+
+if (file.exists("outputs/data/step01_outcome_eda.rds")) {
+  step01_eda <- readRDS("outputs/data/step01_outcome_eda.rds")
+} else {
+  step01_eda <- list(
+    malaria = summarize_outcome_stats(master$df, "malaria_cases"),
+    dengue  = summarize_outcome_stats(master$df, "dengue_cases")
+  )
+  save_step_artifact(step01_eda, "step01_outcome_eda")
+}
+
+df  <- master$df
+shp <- master$shp
+```
+
+## Data Panel 
+
+The table below confirms that `district_idx` (`1-10`) is aligned with the shapefile geometry `shp` and the Queen contiguity graph used for INLA spatial models (Besag, BYM, BYM2).
+
+```{r tbl-nb-check}
+fmt_tbl(
+  master$nb_summary,
+  caption = "Verification of Spatial Indices and Queen Contiguity Structure (10 Districts/Cities of East Kalimantan)"
+)
+```
+
+## Summary Statistics of Case Distributions & Overdispersion
+
+```{r tbl-outcome-overall}
+overall_tbl <- dplyr::bind_rows(
+  step01_eda$malaria$overall,
+  step01_eda$dengue$overall
+) |>
+  dplyr::mutate(outcome = ifelse(outcome == "malaria_cases", "Malaria", "Dengue"))
+
+fmt_tbl(
+  overall_tbl,
+  caption = "Overall Characteristics of Monthly Malaria & Dengue Counts (2015–2024, N = 1,200 Observations)",
+  digits = 2
+)
+```
+
+Both diseases display **severe overdispersion** (`var_to_mean` = `r round(step01_eda$malaria$overall$var_to_mean, 1)` for Malaria and `r round(step01_eda$dengue$overall$var_to_mean, 1)` for Dengue), accompanied by zero-case months of `r round(step01_eda$malaria$overall$pct_zeros, 1)`% for Malaria and `r round(step01_eda$dengue$overall$pct_zeros, 1)`% for Dengue.
+
+These characteristics motivate the formal comparison of Poisson, Negative Binomial, and Zero-Inflated/Hurdle count likelihoods in the next chapter.
+
+## Disease Burden by District and Year
+
+::: {.panel-tabset}
+
+### Malaria — by District
+```{r tbl-mal-dist}
+fmt_tbl(step01_eda$malaria$by_district, caption = "Summary of Malaria Cases by District/City (2015–2024)", digits = 2)
+```
+
+### Dengue — by District
+```{r tbl-den-dist}
+fmt_tbl(step01_eda$dengue$by_district, caption = "Summary of Dengue Cases by District/City (2015–2024)", digits = 2)
+```
+
+### Malaria — by Year (Pre vs. Post-IKN)
+```{r tbl-mal-yr}
+fmt_tbl(step01_eda$malaria$by_year, caption = "Annual Trend of Malaria Cases (2015–2024)", digits = 2)
+```
+
+### Dengue — by Year (Pre vs. Post-IKN)
+```{r tbl-den-yr}
+fmt_tbl(step01_eda$dengue$by_year, caption = "Annual Trend of Dengue Cases (2015–2024)", digits = 2)
+```
+
+:::
+
+## Spatio-Temporal Visual Exploration with `GHRexplore`
+
+```{r build-ghrexplore-outcomes}
+mal_plots <- plot_outcome_eda_suite(df, shp, "malaria_cases", label = "Malaria", palette = "Reds")
+den_plots <- plot_outcome_eda_suite(df, shp, "dengue_cases",  label = "Dengue",  palette = "Blues")
+```
+
+### Monthly Incidence Time Series (per 100,000 Population)
+
+::: {.panel-tabset}
+
+#### Malaria
+```{r fig-mal-ts, fig.height=7}
+mal_plots$ts_inc
+```
+
+#### Dengue
+```{r fig-den-ts, fig.height=7}
+den_plots$ts_inc
+```
+
+:::
+
+### Spatio-Temporal Heatmaps & Seasonal Profiles
+
+::: {.panel-tabset}
+
+#### Malaria — Heatmap
+```{r fig-mal-heat, fig.height=6}
+mal_plots$heatmap
+```
+
+#### Malaria — Seasonality
+```{r fig-mal-seas, fig.height=7}
+mal_plots$seasonality
+```
+
+#### Dengue — Heatmap
+```{r fig-den-heat, fig.height=6}
+den_plots$heatmap
+```
+
+#### Dengue — Seasonality
+```{r fig-den-seas, fig.height=7}
+den_plots$seasonality
+```
+
+:::
+
+### Spatial Incidence Maps (Overall Mean & Annual Evolution)
+
+::: {.panel-tabset}
+
+#### Malaria — 2015–2024 Mean Map
+```{r fig-mal-map, fig.height=6}
+mal_plots$map_overall
+```
+
+#### Malaria — Annual Evolution
+```{r fig-mal-map-yr, fig.height=8}
+mal_plots$map_yearly
+```
+
+#### Dengue — 2015–2024 Mean Map
+```{r fig-den-map, fig.height=6}
+den_plots$map_overall
+```
+
+#### Dengue — Annual Evolution
+```{r fig-den-map-yr, fig.height=8}
+den_plots$map_yearly
+```
+
+:::
+
+## Key Findings from Outcome Exploration
+
+- **Contrasting Spatial Ecology:** Malaria is heavily concentrated in the forest–plantation border and the IKN area (**PPU** accounts for `r round(step01_eda$malaria$by_district$pct_of_province[1], 1)`% of provincial cases, followed by Paser and Kutim), whereas Dengue is concentrated in densely populated urban centers (**Samarinda**, **Balikpapan**, and **Kukar**).
+- **Temporal Dynamics:** Malaria cases rose significantly in 2022–2023 (the early phase of the IKN’s construction) before falling in 2024; dengue exhibited a pronounced multi-year epidemic cycle (peaking in 2016, 2019 and 2024) as well as strong seasonal patterns.
+- **Cached .RData:** `outputs/data/master_panel.rds` (`.RData`) and `outputs/data/step01_outcome_eda.rds` (`.RData`).

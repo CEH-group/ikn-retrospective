@@ -1,0 +1,145 @@
+# Spatial Random Effect 
+
+This chapter evaluates pure *spatial random effect* specifications, without temporal random effects or covariates, for Malaria and Dengue incidence using the optimal likelihoods from Chapter [Likelihood Distribution](02_likelihood_selection.qmd).
+
+Candidate structures include:
+
+- `S0_Null`: Intercept only + `offset(log(population))`
+- `S1_Spatial_IID`: Unstructured spatial heterogeneity (*independent & identically distributed*)
+- `S2_Spatial_Besag`: *Intrinsic Conditional Autoregressive* (ICAR / Besag, `scale.model = TRUE`, `constr = TRUE`)
+- `S3_Spatial_BesagProper`: *Proper CAR* (`besagproper`)
+- `S4_Spatial_BYM`: Classic Besag–York–Mollié (ICAR + IID)
+- `S5_Spatial_BYM2`: Riebler et al. (2016) scaled BYM parameterization with *PC priors* on total precision $\tau$ and structured variance mixing proportion $\phi$
+
+```{r setup-ch4}
+source("R/00_setup_and_prep.R")
+source("R/02_inla_gof_helpers.R")
+source("R/03_re_selection_helpers.R")
+
+master     <- readRDS("outputs/data/master_panel.rds")
+step02_lik <- readRDS("outputs/data/step02_likelihood.rds")
+
+if (file.exists("outputs/data/step04_spatial_re.rds")) {
+  step04_spat <- readRDS("outputs/data/step04_spatial_re.rds")
+} else {
+  step04_spat <- list(
+    malaria = fit_spatial_re_candidates(master$df, "malaria_cases", family = step02_lik$malaria$best_family, graph_path = master$graph_path, nthreads = 4),
+    dengue  = fit_spatial_re_candidates(master$df, "dengue_cases",  family = step02_lik$dengue$best_family,  graph_path = master$graph_path, nthreads = 4)
+  )
+  save_step_artifact(step04_spat, "step04_spatial_re")
+}
+```
+
+## Comparison of Spatial Random Effect Candidates (DIC, WAIC, LMS)
+
+::: {.panel-tabset}
+
+### Malaria GoF Table
+
+```{r tbl-spat-mal}
+fmt_tbl(
+  step04_spat$malaria$gof |> dplyr::select(model_id, model_label, dic, delta_dic, waic, delta_waic, lms, mae, rmse),
+  caption = "Comparison of Spatial Random Effect Structures - Malaria",
+  digits = 2
+)
+```
+
+### Dengue GoF Table
+
+```{r tbl-spat-den}
+fmt_tbl(
+  step04_spat$dengue$gof |> dplyr::select(model_id, model_label, dic, delta_dic, waic, delta_waic, lms, mae, rmse),
+  caption = "Comparison of Spatial Random Effect Structures - Dengue",
+  digits = 2
+)
+```
+
+:::
+
+## GoF Visualisation & Spatial Relative Risk Maps
+
+::: {.panel-tabset}
+
+### Malaria WAIC Comparison
+
+```{r fig-gof-spat-mal, fig.height=5}
+if (!is.null(step04_spat$malaria$ghr_models)) {
+  GHRmodel::plot_gof(
+    mod_gof = step04_spat$malaria$ghr_models$mod_gof,
+    metric = "waic",
+    mod_label = step04_spat$malaria$label_map,
+    var_arrange = "waic"
+  ) + ggplot2::labs(title = "Malaria - WAIC Comparison of Spatial Random Effect Structures")
+}
+```
+
+### Malaria Best Spatial RE Map
+```{r fig-re-spat-mal, fig.height=6}
+if (!is.null(step04_spat$malaria$ghr_models)) {
+  plot_mid <- step04_spat$malaria$best_model_id
+  if (!(plot_mid %in% step04_spat$malaria$ghr_models$mod_gof$model_id)) {
+    plot_mid <- step04_spat$malaria$ghr_models$mod_gof$model_id[
+      which.min(step04_spat$malaria$ghr_models$mod_gof$waic)
+    ]
+  }
+  GHRmodel::plot_re(
+    models = step04_spat$malaria$ghr_models,
+    mod_id = plot_mid,
+    re_id = "district_idx",
+    map = master$shp,
+    map_area = "district_idx",
+    exp = TRUE,
+    palette = "-RdBu",
+    centering = 1,
+    title = paste0("Malaria - Spatial Relative Risk (", step04_spat$malaria$label_map[plot_mid], ")")
+  )
+}
+```
+
+### Dengue WAIC Comparison
+
+```{r fig-gof-spat-den, fig.height=5}
+if (!is.null(step04_spat$dengue$ghr_models)) {
+  GHRmodel::plot_gof(
+    mod_gof = step04_spat$dengue$ghr_models$mod_gof,
+    metric = "waic",
+    mod_label = step04_spat$dengue$label_map,
+    var_arrange = "waic"
+  ) + ggplot2::labs(title = "Dengue - WAIC Comparison of Spatial Random Effect Structures")
+}
+```
+
+### Dengue Best Spatial RE Map
+
+```{r fig-re-spat-den, fig.height=6}
+if (!is.null(step04_spat$dengue$ghr_models)) {
+  plot_mid <- step04_spat$dengue$best_model_id
+  if (!(plot_mid %in% step04_spat$dengue$ghr_models$mod_gof$model_id)) {
+    plot_mid <- step04_spat$dengue$ghr_models$mod_gof$model_id[
+      which.min(step04_spat$dengue$ghr_models$mod_gof$waic)
+    ]
+  }
+  GHRmodel::plot_re(
+    models = step04_spat$dengue$ghr_models,
+    mod_id = plot_mid,
+    re_id = "district_idx",
+    map = master$shp,
+    map_area = "district_idx",
+    exp = TRUE,
+    palette = "-RdBu",
+    centering = 1,
+    title = paste0("Dengue - Spatial Relative Risk (", step04_spat$dengue$label_map[plot_mid], ")")
+  )
+}
+```
+
+:::
+
+
+## Summary of Spatial Random Effect Decisions
+
+- **Malaria:** Including a pure spatial random effect substantially reduces WAIC compared with the Null model; the top candidate is **`r step04_spat$malaria$best_label`** (WAIC = `r round(min(step04_spat$malaria$gof$waic), 2)`).
+- **Dengue:** The top spatial candidate is **`r step04_spat$dengue$best_label`** (WAIC = `r round(min(step04_spat$dengue$gof$waic), 2)`).
+- Because East Kalimantan comprises $N = 10$ districts/cities, WAIC differences among `IID`, `Besag`, `BYM`, and `BYM2` are modest ($\Delta\text{WAIC} < 2$). The next chapter therefore re-evaluates all spatial candidates jointly alongside the best temporal random effect from Chapter [Temporal Random Effect](03_temporal_re.qmd).
+
+

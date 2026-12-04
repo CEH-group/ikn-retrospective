@@ -1,0 +1,360 @@
+---
+title: "1. Terrain"
+subtitle: "Elevation · slope · aspect · TWI"
+---
+
+## Load library
+
+```{r}
+library(terra)
+library(tmap)
+library(ggplot2)
+library(exactextractr)   
+library(sf)
+library(dplyr)
+library(readr)
+library(whitebox)
+```
+
+
+## Set filepath
+
+```{r}
+# CONFIG — adjust paths to the environment
+WORKDIR      <- getwd()
+
+TILE_DIR        <- paste0(WORKDIR, "/data/base/rst/terrain")
+OUT_RASTER      <- paste0(WORKDIR, "/data/output/rst/")
+OUT_CSV         <- paste0(WORKDIR, "/data/output/csv/")
+OUT_RDS         <- paste0(WORKDIR, "/data/output/rds/")
+DISTRICT_SHP    <- paste0(WORKDIR, "/data/base/kaltim_kabkot_kemendagri_2024.shp")
+SUBDISTRICT_SHP <- paste0(WORKDIR, "/data/base/Kaltim_Kec_Kemendagri_2024.shp")
+
+# Band order must match your GEE export:
+# terrain.select(['elevation', 'slope', 'aspect'])
+BAND_NAMES <- c("elevation", "slope", "aspect")
+```
+
+
+## Terrain Covariate Extraction
+
+- Input : 4 GEE-exported tiles (NW, NE, SW, SE), 3-band each bands: elevation (m), slope (deg), aspect (deg)
+- Output: elevation.tif, slope.tif, aspect.tif, terrain_district_means.csv
+
+
+### 1. Mosaic raster 
+
+```{r}
+# 1. MOSAIC 4 TILES INTO ONE IMAGE
+message("Step 1: Mosaicking tiles...")
+
+tile_files <- list.files(
+  TILE_DIR,
+  pattern   = "Terrain_Kaltim_(NW|NE|SW|SE)\\.tif$",
+  full.names = TRUE
+)
+
+if (length(tile_files) != 4) {
+  stop("Expected 4 tile files. Found: ", length(tile_files),
+       ". Check TILE_DIR and file naming.")
+}
+
+message("  Found tiles: ", paste(basename(tile_files), collapse = ", "))
+```
+
+
+```{r}
+tile_rasters   <- lapply(tile_files, rast)
+terrain_mosaic <- mosaic(sprc(tile_rasters), fun = "mean")
+names(terrain_mosaic) <- BAND_NAMES
+
+message("  Bands    : ", paste(names(terrain_mosaic), collapse = ", "))
+message("  CRS      : ", crs(terrain_mosaic, proj = TRUE))
+message("  Extent   : ", paste(round(as.vector(ext(terrain_mosaic)), 4), collapse = ", "))
+
+# Save full 3-band mosaic (recommended for QC and future reuse)
+dir.create(OUT_RASTER, recursive = TRUE, showWarnings = FALSE)
+writeRaster(terrain_mosaic,
+            file.path(OUT_RASTER, "Terrain_Kaltim_mosaic.tif"),
+            overwrite = TRUE)
+message("  Saved: Terrain_Kaltim_mosaic.tif")
+```
+### 2. Load districts, align CRS, crop & mask
+
+```{r}
+# 2. LOAD DISTRICTS, ALIGN CRS, CROP & MASK
+message("\nStep 2: Loading district boundaries...")
+
+districts <- st_read(DISTRICT_SHP, quiet = TRUE)
+subdistricts <- st_read(SUBDISTRICT_SHP, quiet = TRUE)
+
+# Always align vector CRS to raster CRS
+districts <- st_transform(districts, crs(terrain_mosaic, proj = TRUE))
+subdistricts <- st_transform(subdistricts, crs(terrain_mosaic, proj = TRUE))
+
+message("  Districts loaded: ", nrow(districts), " features")
+message("  District columns: ", paste(names(districts), collapse = ", "))
+```
+
+
+```{r}
+# Dissolve to province boundary for masking
+kaltim_boundary <- st_union(districts) |> vect()
+
+# Crop and mask to province extent
+message("\nStep 3: Cropping and masking to Kaltim boundary...")
+terrain_masked <- terrain_mosaic |>
+  crop(kaltim_boundary) |>
+  mask(kaltim_boundary)
+```
+### 3. Separate bands
+
+```{r}
+# 3. SEPARATE BANDS AND SAVE
+message("\nStep 4: Writing individual band rasters...")
+
+for (band in BAND_NAMES) {
+  out_path <- file.path(OUT_RASTER, paste0(band, ".tif"))
+  writeRaster(terrain_masked[[band]], out_path, overwrite = TRUE)
+  message("  Saved: ", band, ".tif")
+}
+```
+
+### 4. District-level extraction
+
+```{r}
+# 4. DISTRICT-LEVEL EXTRACTION
+message("\nStep 5: Extracting district-level statistics...")
+
+elevation_r <- terrain_masked[["elevation"]]
+slope_r     <- terrain_masked[["slope"]]
+aspect_r    <- terrain_masked[["aspect"]]
+
+# Elevation and slope — linear variables, arithmetic mean is correct
+dist_elev_stats  <- exact_extract(
+  elevation_r, 
+  districts, 
+  fun = c('mean', 'min', 'max', 'stdev'), 
+  progress = FALSE)
+
+dist_slope_stats <- exact_extract(
+  slope_r,     
+  districts, 
+  fun = c('mean', 'min', 'max', 'stdev'), 
+  progress = FALSE)
+```
+
+```{r}
+# SUBDISTRICT-LEVEL EXTRACTION (optional)
+subdist_elev_stats  <- exact_extract(
+  elevation_r, 
+  subdistricts, 
+  fun = c('mean', 'min', 'max', 'stdev'), 
+  progress = FALSE)
+
+subdist_slope_stats <- exact_extract(
+  slope_r,     
+  subdistricts, 
+  fun = c('mean', 'min', 'max', 'stdev'), 
+  progress = FALSE)
+```
+
+```{r}
+districts$elev_mean <- dist_elev_stats$mean
+subdistricts$elev_mean <- subdist_elev_stats$mean
+```
+
+```{r}
+elev_shp <- districts %>% dplyr::select(nama_kab, luas_wilay, elev_mean)
+saveRDS(elev_shp, file=paste0(OUT_RDS, "/elevation.RDS"))
+```
+
+
+```{r}
+plot(elevation_r, main="DEM", col = terrain.colors(100))
+plot(st_geometry(districts), add = TRUE, border = "black",  lwd = 1.0, col = NA)
+```
+
+```{r}
+plot(elevation_r, main="DEM", col = terrain.colors(100))
+plot(st_geometry(subdistricts), add = TRUE, border = "black",  lwd = 1.0, col = NA)
+```
+
+```{r}
+tm_shape(districts) +
+  tm_fill("elev_mean",
+          palette = terrain.colors(10),
+          title = "Mean Elevation (m)",
+          breaks = c(0, 100, 200, 400, 600, 800)) +
+  tm_borders(col = "white", lwd = 0.3) +
+  tm_layout(main.title = "Mean Elevation per District",
+            legend.outside = TRUE)
+```
+
+
+```{r}
+tm_shape(subdistricts) +
+  tm_fill("elev_mean",
+          palette = terrain.colors(10),
+          title = "Mean Elevation (m)",
+          breaks = c(0, 100, 200, 400, 600, 800, 1000)) +
+  tm_borders(col = "white", lwd = 0.3) +
+  tm_layout(main.title = "Mean Elevation per Subdistrict",
+            legend.outside = TRUE)
+```
+
+
+### (Optional) Extraction of aspect 
+
+ASPECT — circular variable: arithmetic mean is NOT valid
+
+- Decompose into northness (cos) and eastness (sin) components.
+- Extract means of these components instead.
+- Reference: Zar (1999), Biostatistical Analysis, Chapter 26.
+
+
+```{r}
+aspect_rad  <- aspect_r * (pi / 180)   # degrees to radians
+northness_r <- cos(aspect_rad)          # +1 = N-facing, -1 = S-facing
+eastness_r  <- sin(aspect_rad)          # +1 = E-facing, -1 = W-facing
+
+north_mean <- exact_extract(northness_r, districts, fun = "mean", progress = FALSE)
+east_mean  <- exact_extract(eastness_r,  districts, fun = "mean", progress = FALSE)
+
+# Circular mean of aspect in degrees [0, 360] — for reference / reporting
+# Note: this is the back-transformed circular mean, not a simple average
+aspect_circ_mean <- (atan2(east_mean, north_mean) * (180 / pi)) %% 360
+```
+
+
+### 5. Topographic Wetness Index (TWI) 
+
+```{r}
+# 5. Topographic Wetness Index (TWI) using WhiteboxTools
+wbt_init()
+
+ELEV_PATH <- file.path(OUT_RASTER, "elevation.tif")
+SLOPE_PATH <- file.path(OUT_RASTER, "slope.tif")
+
+# STEP 1 — FILL DEPRESSIONS IN DEM (critical)
+message("Step 1: Filling depressions...")
+
+FILLED_PATH <- file.path(OUT_RASTER, "elevation_filled.tif")
+wbt_fill_depressions(
+  dem = ELEV_PATH,
+  output = FILLED_PATH
+)
+
+elev_orig   <- rast(ELEV_PATH)
+elev_filled <- rast(FILLED_PATH)
+message("  Original DEM min : ", global(elev_orig,   "min", na.rm = TRUE)[[1]])
+message("  Filled DEM min   : ", global(elev_filled, "min", na.rm = TRUE)[[1]])
+message("  Values should be same or slightly higher after filling")
+```
+```{r}
+# STEP 2 — FLOW DIRECTION (D8 algorithm)
+message("\nStep 2: Computing D8 flow direction...")
+
+FLOWDIR_PATH <- file.path(OUT_RASTER, "flow_direction.tif")
+
+wbt_d8_pointer(
+  dem    = FILLED_PATH,
+  output = FLOWDIR_PATH
+)
+```
+
+
+```{r}
+# STEP 3 — SPECIFIC CATCHMENT AREA (flow accumulation)
+message("\nStep 3: Computing specific catchment area...")
+
+SCA_PATH <- file.path(OUT_RASTER, "specific_catchment_area.tif")
+
+wbt_d8_flow_accumulation(
+  input    = FILLED_PATH,
+  output   = SCA_PATH,
+  out_type = "specific contributing area"  # gives SCA in m² per m
+)
+```
+
+
+```{r}
+# STEP 4 — COMPUTE TWI
+message("\nStep 4: Computing TWI...")
+
+sca       <- rast(SCA_PATH)
+slope_deg <- rast(SLOPE_PATH)
+
+# Convert slope to radians
+slope_rad <- slope_deg * (pi / 180)
+
+# Flat areas (slope = 0) cause tan(0) = 0 → division by zero → Inf
+# Apply a minimum slope threshold — common practice
+# Using 0.001 radians (~0.057°) as floor, following standard practice
+# You may verify this threshold against your study area characteristics
+MIN_SLOPE_RAD <- 0.001
+slope_rad_safe <- max(slope_rad, MIN_SLOPE_RAD)
+
+# Align extents — SCA and slope should match, but check
+if (!compareGeom(sca, slope_rad_safe, stopOnError = FALSE)) {
+  message("  Extent mismatch — resampling SCA to slope extent")
+  sca <- resample(sca, slope_rad_safe, method = "bilinear")
+}
+
+# TWI formula
+twi <- log(sca / tan(slope_rad_safe))
+
+TWI_PATH <- file.path(OUT_RASTER, "twi.tif")
+writeRaster(twi, TWI_PATH, overwrite = TRUE)
+
+message("  TWI saved: ", TWI_PATH)
+message("  TWI range: ",
+        round(global(twi, "min", na.rm = TRUE)[[1]], 2), " to ",
+        round(global(twi, "max", na.rm = TRUE)[[1]], 2))
+```
+
+
+```{r}
+# --------------------------------------------------------------
+# STEP 5 — EXTRACT DISTRICT-LEVEL MEAN TWI
+# --------------------------------------------------------------
+message("\nStep 5: Extracting district-level mean TWI...")
+
+dist_twi_stats <- exact_extract(
+  twi, 
+  districts, 
+  fun = c('mean', 'min', 'max', 'stdev')
+)
+
+districts$twi_mean <- dist_twi_stats$mean
+covariate_shp <- districts %>% dplyr::select(nama_kab, luas_wilay, elev_mean, twi_mean)
+
+saveRDS(covariate_shp, file=paste0(OUT_RDS, "/covariates.RDS"))
+```
+
+
+### 6. Merge results
+
+```{r}
+message("\nStep 6: Saving CSV...")
+
+result_df <- districts |>
+  st_drop_geometry() |>
+  mutate(
+    elev_mean            = round(elev_mean,        2),   # metres
+    twi_mean             = round(twi_mean, 4)
+    # slope_mean_deg      = round(slope_mean,        4),   # degrees
+    #aspect_northness     = round(north_mean,        4),   # cos(aspect) — use as model covariate
+    #aspect_eastness      = round(east_mean,         4),   # sin(aspect) — use as model covariate
+    #aspect_circ_mean_deg = round(aspect_circ_mean,  2)    # back-transformed circular mean
+  )
+
+dir.create(OUT_CSV, recursive = TRUE, showWarnings = FALSE)
+write_csv(result_df, file.path(OUT_CSV, "topo_district_means.csv"))
+
+message("Done.")
+message("CSV saved to : ", file.path(OUT_CSV, "topo_district_means.csv"))
+message("Rows         : ", nrow(result_df))
+message("Columns      : ", paste(names(result_df), collapse = ", "))
+```
+

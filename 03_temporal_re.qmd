@@ -1,0 +1,96 @@
+# Temporal Random Effect
+
+```{r setup-ch3}
+source("R/00_setup_and_prep.R")
+source("R/02_inla_gof_helpers.R")
+source("R/03_re_selection_helpers.R")
+
+master     <- readRDS("outputs/data/master_panel.rds")
+step02_lik <- readRDS("outputs/data/step02_likelihood.rds")
+
+if (file.exists("outputs/data/step03_temporal_re.rds")) {
+  step03_temp <- readRDS("outputs/data/step03_temporal_re.rds")
+} else {
+  step03_temp <- list(
+    malaria = fit_temporal_re_candidates(master$df, "malaria_cases", family = step02_lik$malaria$best_family, nthreads = 4),
+    dengue  = fit_temporal_re_candidates(master$df, "dengue_cases",  family = step02_lik$dengue$best_family,  nthreads = 4)
+  )
+  save_step_artifact(step03_temp, "step03_temporal_re")
+}
+```
+
+Using the optimal likelihoods selected in the previous chapter (**`r step02_lik$malaria$best_family`** for Malaria; **`r step02_lik$dengue$best_family`** for Dengue) with `offset(log(population))`, this chapter evaluates candidate *temporal random effect* structures without spatial effects or covariates:
+
+- **(IID) Independence:** `T1_Time_IID` ($t \in \{1,\dots,120\}$) and `T5_Month_IID + Year_IID`
+- **(RW) Smoothness:** `T2_Time_RW1` and `T3_Time_RW2`
+- **(AR) Autoregressive:** `T4_Time_AR1`
+- **Cyclic Seasonal + Inter-annual Decomposition:** `T6`–`T10` (combinations of cyclic `month_idx` RW1/RW2 with `year_idx` IID/RW1/AR1)
+- **Monthly Autoregressive + Cyclic Seasonality:** `T11_Time_AR1 + Month_RW2_cyc`
+
+All candidates employ *Penalized Complexity (PC) priors* and are fitted via `GHRmodel::fit_models()` and combined using `GHRmodel::stack_models()`.
+
+## Comparison of Temporal Random Effect Candidates (DIC, WAIC, LMS)
+
+::: {.panel-tabset}
+
+### Malaria GoF Table
+
+```{r tbl-temp-mal}
+fmt_tbl(
+  step03_temp$malaria$gof |> dplyr::select(model_id, model_label, dic, delta_dic, waic, delta_waic, lms, mae, rmse),
+  caption = "Comparison of Temporal Random Effect Structures — Malaria",
+  digits = 2
+)
+```
+
+### Dengue GoF Table
+
+```{r tbl-temp-den}
+
+fmt_tbl(
+  step03_temp$dengue$gof |> dplyr::select(model_id, model_label, dic, delta_dic, waic, delta_waic, lms, mae, rmse),
+  caption = "Comparison of Temporal Random Effect Structures — Dengue",
+  digits = 2
+)
+```
+
+:::
+
+## Comparison of WAIC Visualisation 
+
+::: {.panel-tabset}
+
+### Malaria WAIC Comparison
+
+```{r fig-gof-temp-mal, fig.height=6}
+if (!is.null(step03_temp$malaria$ghr_models)) {
+  GHRmodel::plot_gof(
+    mod_gof = step03_temp$malaria$ghr_models$mod_gof,
+    metric = "waic",
+    mod_label = step03_temp$malaria$label_map,
+    var_arrange = "waic"
+  ) + ggplot2::labs(title = "Malaria — WAIC Comparison of Temporal Random Effect Structures")
+}
+```
+
+### Dengue WAIC Comparison
+
+```{r fig-gof-temp-den, fig.height=6}
+if (!is.null(step03_temp$dengue$ghr_models)) {
+  GHRmodel::plot_gof(
+    mod_gof = step03_temp$dengue$ghr_models$mod_gof,
+    metric = "waic",
+    mod_label = step03_temp$dengue$label_map,
+    var_arrange = "waic"
+  ) + ggplot2::labs(title = "Dengue — WAIC Comparison of Temporal Random Effect Structures")
+}
+```
+
+:::
+
+## Selected Temporal Random Effect Structures
+
+- **Malaria:** **`r step03_temp$malaria$best_label`** ` (`r step03_temp$malaria$best_term`) `, achieving the lowest WAIC = `r round(min(step03_temp$malaria$gof$waic), 2)`.
+- **Dengue:** **`r step03_temp$dengue$best_label`** ` (`r step03_temp$dengue$best_term`) `, achieving the lowest WAIC = `r round(min(step03_temp$dengue$gof$waic), 2)`.
+
+These best-fit temporal structures are stored in `outputs/data/step03_temporal_re.rds` and paired with all candidate spatial structures in the next chapter.

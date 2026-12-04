@@ -1,0 +1,87 @@
+project:
+  type: book
+  output-dir: docs
+
+book:
+  title: "Retrospective study"
+  subtitle: "Malaria and dengue in East Kalimantan (2015-2024)"
+  author: 
+    - name: "Alfa Pradana"
+      email: alfa.pradana@monash.edu
+      affiliations:
+      - name: SPHPM, Monash University
+  # date: today
+  # search: true
+  sidebar:
+    style: floating
+  page-footer:
+    left: |
+      Powered by [Quarto](https://quarto.org).
+    center: |
+      &copy; 2026 Monash University.
+    right: |
+       License: [CC BY NC SA 4.0](https://creativecommons.org/licenses/by-nc-sa/4.0).
+    border: true
+  chapters:
+    - index.qmd
+    - text: "---"
+    - part: "Data sources"
+      chapters:
+        - 00_data_summary.qmd
+        - 00b_data_collection.qmd
+    - part: 00c_data_preprocessing.qmd
+      chapters:
+        - preprocessing/01_extract_topo.qmd
+        - preprocessing/02_extract_climate.qmd
+        - preprocessing/03_extract_spectral_env.qmd
+        - preprocessing/04_extract_tmf_data.qmd
+        - preprocessing/05_extract_lulc_esri.qmd
+        - preprocessing/06_extract_lulc_mapbiomas.qmd
+    - part: "Model building: outcome & likelihood"
+      chapters:
+        - 01_outcome_exploration.qmd
+        - 02_likelihood_selection.qmd
+    - part: "Model building: random-effects"
+      chapters:
+        - 03_temporal_re.qmd
+        - 04_spatial_re.qmd
+        - 05_spatiotemporal_re.qmd
+    - part: "Model building: covariates"
+      chapters:
+        - 06_covariate_exploration.qmd
+        - 07_univariate_screening.qmd
+        - 08_lagged_and_dlnm.qmd
+        - 09_multivariate_selection.qmd
+    - part: "Model building: final model & IKN effect"
+      chapters:
+        - 10_combined_re_covariates.qmd
+        - 11_ikn_impact_and_validation.qmd
+    - text: "---"
+  appendices:
+    - 12_recommendations.qmd
+    - appendix_function_reference.qmd
+
+# lang: en
+
+format:
+  html:
+    theme: cosmo
+    css: styles.css
+    toc: true
+    toc-depth: 3
+    number-depth: 3
+    number-sections: false      # The chapter title already includes “Step N-th”
+    code-fold: show # true
+    code-tools: true
+    code-link: true
+    code-line-numbers: true
+    df-print: paged
+    fig-width: 10
+    fig-height: 6
+    embed-resources: false
+
+execute:
+  echo: true
+  warning: false
+  message: false
+  freeze: auto

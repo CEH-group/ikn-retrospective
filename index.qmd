@@ -1,0 +1,49 @@
+# Preface
+
+This Quarto book documents a structured Bayesian hierarchical spatio-temporal modeling built with **R-INLA** and the **GHRtools** ecosystem for a retrospective study of **Malaria** and **Dengue** cases across **10 districts and cities of East Kalimantan Province, Indonesia** from **January 2015 to December 2024** (1,200 panel observations).
+
+## Research Questions
+
+How have malaria and dengue incidence patterns changed in East Kalimantan over the past decade (2015-2025), and what environmental and climatic factors are associated with these changes?
+
+## Primary Hypothesis
+
+- Climate and environmental factors are significantly associated with the incidence of malaria and dengue
+- Climate effects are nonlinear and respond with a time lag
+- Malaria and dengue respond differently to environmental and climatic drivers
+- Land-use land-cover changes associated with IKN development have transformed the historical relationship between disease and the environment.
+
+## Workflow
+
+1. Characterize the spatial, temporal, and seasonal dynamics of **Malaria** and **Dengue** incidence.
+2. Systematically identify the optimal count likelihood, temporal random effect structure, spatial random effect structure, and combined spatio-temporal random effect specification using **DIC, WAIC, CPO/LMS, and PIT** diagnostics.
+3. Screen and select environmental, climatic (including **1–6 month lags** and **Distributed Lag Non-Linear Models** via `GHRmodel::crossbasis_inla()`), topographic, land-use/land-cover change (**MapBiomas Collection 4** & **JRC TMF**), and socio-demographic covariates in a staged univariate-to-multivariate (*backward drop-one*) workflow.
+4. Test the central hypothesis regarding the impact of the **Nusantara National Capital (IKN)** development in Kutai Kartanegara (`Kukar`) and Penajam Paser Utara (`PPU`) during the post-2022 construction era (`Post-IKN`, 2022–2024) by comparing models **with vs. without IKN covariates** (*Difference-in-Differences*, `is_ikn × is_post`).
+## Modular Pipeline Overview (11 Main Chapters & 2 Appendices)
+
+| Section | Quarto File | Analytical Focus | Reusable `.RData` |
+|---|---|---|---|
+| **Ch. 1** | `01_outcome_exploration.qmd` | Master panel assembly, spatial index alignment & `nb_aligned.graph`, Malaria & Dengue EDA (`GHRexplore`) | `master_panel.rds/.RData`, `step01_outcome_eda.rds/.RData` |
+| **Ch. 2** | `02_likelihood_selection.qmd` | Likelihood selection (Poisson, NB, ZIP0/1, ZINB0/1) | `step02_likelihood.rds/.RData` |
+| **Ch. 3** | `03_temporal_re.qmd` | Temporal random effect selection (IID, RW1, RW2, AR1, cyclic seasonal + annual) | `step03_temporal_re.rds/.RData` |
+| **Ch. 4** | `04_spatial_re.qmd` | Spatial random effect selection (IID, Besag, Besagproper, BYM, BYM2) | `step04_spatial_re.rds/.RData` |
+| **Ch. 5** | `05_spatiotemporal_re.qmd` | Pairing best temporal RE × candidate spatial REs (+ space-time interaction) | `step05_spatiotemporal_re.rds/.RData` |
+| **Ch. 6** | `06_covariate_exploration.qmd` | Univariate, bivariate, and multivariate covariate EDA, collinearity & VIF (`GHRexplore`) | `step06_covariate_eda.rds/.RData` |
+| **Ch. 7** | `07_univariate_screening.qmd` | Univariate covariate screening without RE | `step07_univariate_cov.rds/.RData` |
+| **Ch. 8** | `08_lagged_and_dlnm.qmd` | Lagged climate covariates (lags 1–6), multi-lag combinations, & **DLNM** (`crossbasis_inla`) without RE | `step08_lag_dlnm.rds/.RData` |
+| **Ch. 9** | `09_multivariate_selection.qmd` | Full multivariate testing → iterative *backward drop-one* elimination without RE | `step09_multivariate.rds/.RData` |
+| **Ch. 10** | `10_combined_re_covariates.qmd` | Combining best spatio-temporal RE + selected covariates | `step10_re_plus_cov.rds/.RData` |
+| **Ch. 11** | `11_ikn_impact_and_validation.qmd` | IKN impact evaluation (with vs. without IKN) | `step11_ikn_evaluation.rds/.RData` |
+| **Appendix A** | `12_recommendations.qmd` | Recommendations and notes | — |
+| **Appendix B** | `appendix_function_reference.qmd` | Complete reference of all 28 user-defined functions, chapter call map, arguments, and usage patterns | — |
+
+## Reusable User-Defined Function Modules (`../R/`)
+
+All functions shared across both Malaria and Dengue analyses live in the `R/` directory and are automatically sourced with the project root as working directory:
+
+- `R/00_setup_and_prep.R` — Master panel loader, table formatting, and dual `.rds`/`.RData` caching helpers.
+- `R/01_eda_helpers.R` — Outcome and covariate summary builders, `GHRexplore` visualization suites, Spearman correlation screening, and iterative VIF pruning.
+- `R/02_inla_gof_helpers.R` — Count likelihood comparison (`DIC`, `WAIC`, `CPO/LMS`, `PIT` histograms and KS tests) and standardized `GHRmodels` GoF/IRR extractors.
+- `R/03_re_selection_helpers.R` — Temporal, spatial, and combined spatio-temporal random effect evaluators with *Penalized Complexity (PC) priors* using `GHRmodel`.
+- `R/04_cov_lag_dlnm_helpers.R` — Univariate covariate screening, lag 1–6 generation via `GHRmodel::lag_cov()`, DLNM fitting via `crossbasis_inla()`/`crosspred_inla()`, and *backward drop-one* multivariate selection.
+- `R/05_ikn_and_predict_helpers.R` — RE + covariate integration, with vs. without IKN hypothesis testing, PPD simulation, and *Rolling-Origin Temporal Cross-Validation* (2023–2024).

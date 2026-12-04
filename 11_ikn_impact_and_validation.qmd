@@ -1,0 +1,181 @@
+# IKN Policy Impact Evaluation
+
+This chapter tests the study's central hypothesis: **is the construction of Indonesia's new National Capital City (IKN) during the post-2022 period (`Post-IKN`, 2022–2024) associated with changes in the risk of malaria and dengue incidence after controlling for spatio-temporal random effects and selected environmental covariates?**
+
+Five model specifications were systematically compared:
+
+- **`IKN0_Without_IKN`:** Best model in previous step (spatio-temporal RE + environmental covariates, **excluding** IKN terms)
+- **`IKN1_Post2022_Only`:** + `is_post_num` (province-wide post-2022 period shift)
+- **`IKN2_Additive`:** + `is_ikn_num + is_post_num` (additive IKN region indicator + post-2022 period shift)
+- **`IKN3_DiD`:** + `is_ikn_num + is_post_num + ikn_post_interaction` (**Difference-in-Differences**, where $\exp(\beta_{\text{ikn}\times\text{post}})$ estimates the differential Incidence Rate Ratio in IKN districts relative to non-IKN districts during 2022–2024)
+- **`IKN4_DiD_Mediation`:** DiD specification augmented with land-use pressure terms (`mb_forest_loss_pos_z` & `mb_urban_exp_pp_z`) to evaluate mediation through deforestation and urban expansion.
+
+In addition to in-sample criteria (**DIC, WAIC, LMS, MAE, RMSE, CRPS**), we evaluate **Posterior Predictive Checks** and **Rolling-Origin Temporal Cross-Validation (2023–2024)** comparing **Without IKN** vs. **With IKN (DiD)**.
+
+```{r setup-ch11}
+source("R/00_setup_and_prep.R")
+source("R/02_inla_gof_helpers.R")
+source("R/05_ikn_and_predict_helpers.R")
+
+master     <- readRDS("outputs/data/master_panel.rds")
+step11_ikn <- readRDS("outputs/data/step11_ikn_evaluation.rds")
+```
+
+## Model comparison: With vs. Without IKN covariates
+
+::: {.panel-tabset}
+
+### Malaria - GoF table
+
+```{r tbl-ikn-gof-mal}
+fmt_tbl(
+  step11_ikn$malaria$gof |> dplyr::select(model_id, model_label, dic, delta_dic, waic, delta_waic, lms, mae, rmse, crps),
+  caption = "Model Evaluation With vs. Without IKN Covariates - Malaria",
+  digits = 2
+)
+```
+
+### Malaria - DiD Model IRRs (`IKN3_DiD`)
+```{r tbl-ikn-irr-mal}
+fmt_tbl(
+  step11_ikn$malaria$irr_did,
+  caption = "Fixed-Effect & IKN DiD IRR Estimates (is_ikn_num, is_post_num, ikn_post_interaction) - Malaria",
+  digits = 3
+)
+```
+
+### Dengue - GoF table
+
+```{r tbl-ikn-gof-den}
+fmt_tbl(
+  step11_ikn$dengue$gof |> dplyr::select(model_id, model_label, dic, delta_dic, waic, delta_waic, lms, mae, rmse, crps),
+  caption = "Model Evaluation With vs. Without IKN Covariates - Dengue",
+  digits = 2
+)
+```
+
+### Dengue - DiD Model IRRs (`IKN3_DiD`)
+
+```{r tbl-ikn-irr-den}
+fmt_tbl(
+  step11_ikn$dengue$irr_did,
+  caption = "Fixed-Effect & IKN DiD IRR Estimates (is_ikn_num, is_post_num, ikn_post_interaction) - Dengue",
+  digits = 3
+)
+```
+
+:::
+
+## Fixed-Effect IRR Forest Plots 
+
+::: {.panel-tabset}
+
+### Malaria - IRR Forest Plot (`Without IKN` vs. `With IKN DiD`)
+
+```{r fig-ikn-coef-mal, fig.height=6}
+m_ids_mal <- c(step11_ikn$malaria$mid_no_ikn, step11_ikn$malaria$mid_did)
+GHRmodel::plot_coef_lin(
+  models = step11_ikn$malaria$ghr_models,
+  mod_id = m_ids_mal,
+  mod_label = stats::setNames(c("Without IKN", "With IKN (DiD)"), m_ids_mal),
+  exp = TRUE,
+  title = "Malaria — IRR Comparison: Without IKN vs. With IKN (DiD)"
+)
+```
+
+### Dengue - IRR Forest Plot (`Without IKN` vs. `With IKN DiD`)
+```{r fig-ikn-coef-den, fig.height=6}
+m_ids_den <- c(step11_ikn$dengue$mid_no_ikn, step11_ikn$dengue$mid_did)
+GHRmodel::plot_coef_lin(
+  models = step11_ikn$dengue$ghr_models,
+  mod_id = m_ids_den,
+  mod_label = stats::setNames(c("Without IKN", "With IKN (DiD)"), m_ids_den),
+  exp = TRUE,
+  title = "Dengue — IRR Comparison: Without IKN vs. With IKN (DiD)"
+)
+```
+
+:::
+
+## Posterior Predictive Checks 
+
+::: {.panel-tabset}
+
+### Malaria - PPD (`With IKN DiD`)
+
+```{r fig-ppd-mal, fig.height=5}
+if (!is.null(step11_ikn$malaria$ppd_did)) {
+  GHRmodel::plot_ppd(
+    ppd = step11_ikn$malaria$ppd_did,
+    xlim = c(0, 150),
+    xlab = "Monthly Malaria Cases",
+    title = "Malaria — Posterior Predictive Distribution vs. Observed (IKN DiD Model)"
+  )
+}
+```
+
+### Dengue - PPD (`With IKN DiD`)
+
+```{r fig-ppd-den, fig.height=5}
+if (!is.null(step11_ikn$dengue$ppd_did)) {
+  GHRmodel::plot_ppd(
+    ppd = step11_ikn$dengue$ppd_did,
+    xlim = c(0, 250),
+    xlab = "Monthly Dengue Cases",
+    title = "Dengue — Posterior Predictive Distribution vs. Observed (IKN DiD Model)"
+  )
+}
+```
+
+:::
+
+## Out-of-Sample predictive validation: rolling-origin temporal CV (2023–2024)
+
+This expanding-window forecasting evaluation (train 2015–2022 → test 2023; train 2015–2023 → test 2024) scores predictive performance using **CRPS**, **MAE**, **RMSE**, and **95% prediction interval coverage (`cov95_pct`)**. Evaluation starts in **2023** because 2022 is the inaugural year of `Post-IKN` (`is_post_num = 1`), ensuring that `is_post_num` and `ikn_post_interaction` are strictly identifiable within every training fold.
+
+::: {.panel-tabset}
+
+### Malaria - Overall & Per-Year CV Scores
+
+```{r tbl-cv-mal}
+fmt_tbl(step11_ikn$malaria$cv$overall_table, caption = "Out-of-Sample Validation Scores (2023–2024) - Malaria", digits = 2)
+fmt_tbl(step11_ikn$malaria$cv$by_fold_table, caption = "Out-of-Sample Validation Scores by Test Year - Malaria", digits = 2)
+```
+
+### Malaria - Out-of-Sample Forecast vs. Observed (2023–2024)
+```{r fig-cv-mal, fig.height=7}
+pred_m <- step11_ikn$malaria$cv$predictions
+ggplot2::ggplot(pred_m, ggplot2::aes(x = date)) +
+  ggplot2::geom_ribbon(ggplot2::aes(ymin = pred_lci, ymax = pmin(pred_uci, 600), fill = model), alpha = 0.16) +
+  ggplot2::geom_line(ggplot2::aes(y = pred_median, color = model), linewidth = 0.75) +
+  ggplot2::geom_point(ggplot2::aes(y = observed), color = "black", size = 1.2, alpha = 0.8) +
+  ggplot2::facet_wrap(~ district_name, scales = "free_y", ncol = 2) +
+  ggplot2::labs(
+    title = "Malaria - Rolling-Origin Out-of-Sample Median Forecasts (2023–2024): Without vs. With IKN",
+    x = NULL, y = "Monthly Cases", color = "Model (Median)", fill = "Model (95% PI)"
+  ) +
+  theme_kaltim()
+```
+
+### Dengue — Overall & Per-Year CV Scores
+```{r tbl-cv-den}
+fmt_tbl(step11_ikn$dengue$cv$overall_table, caption = "Out-of-Sample Validation Scores (2023–2024) - Dengue", digits = 2)
+fmt_tbl(step11_ikn$dengue$cv$by_fold_table, caption = "Out-of-Sample Validation Scores by Test Year - Dengue", digits = 2)
+```
+
+### Dengue — Out-of-Sample Forecast vs. Observed (2023–2024)
+```{r fig-cv-den, fig.height=7}
+pred_d <- step11_ikn$dengue$cv$predictions
+ggplot2::ggplot(pred_d, ggplot2::aes(x = date)) +
+  ggplot2::geom_ribbon(ggplot2::aes(ymin = pred_lci, ymax = pred_uci, fill = model), alpha = 0.16) +
+  ggplot2::geom_line(ggplot2::aes(y = pred_median, color = model), linewidth = 0.75) +
+  ggplot2::geom_point(ggplot2::aes(y = observed), color = "black", size = 1.2, alpha = 0.8) +
+  ggplot2::facet_wrap(~ district_name, scales = "free_y", ncol = 2) +
+  ggplot2::labs(
+    title = "Dengue - Rolling-Origin Out-of-Sample Median Forecasts (2023–2024): Without vs. With IKN",
+    x = NULL, y = "Monthly Cases", color = "Model (Median)", fill = "Model (95% PI)"
+  ) +
+  theme_kaltim()
+```
+
+:::

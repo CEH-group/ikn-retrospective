@@ -1,0 +1,805 @@
+---
+title: "5. LULC: Esri Living Atlas"
+subtitle: "2017–2025 · class shares · transitions · fragmentation"
+---
+
+::: {.callout-note collapse="true"}
+## Data notes 
+
+- **Tile CRS differs per tile**: 49N → EPSG:32649, 50N → EPSG:32650,
+  50M → EPSG:32750. Reprojection *before* mosaicking is mandatory here (unlike
+  the climate/spectral scripts, where all tiles share one CRS).
+- **Admin boundary**: EPSG:32750 (UTM 50S); field `nama_kab`
+  (e.g. "KAB. BERAU", "KOTA SAMARINDA"), 10 polygons.
+- **File naming**: `{TILE}_{YYYYMMDD}-{YYYYMMDD}.tif` for annual composites
+  (2017–2025, 9 files/tile) plus one `{TILE}_PROB.tif` per tile
+  (classification confidence — excluded from the year catalogue).
+- **Raster type**: single-band uint8, nodata = 0, 10 m.
+- **Class codes present**: 1, 2, 4, 5, 7, 8, 9 (rare), 10, 11. Codes 3 and 6
+  are unused, consistent with the Esri/Impact Observatory 10-class legend.
+:::
+
+::: {.callout-warning}
+## Check before re-running
+
+1. Column naming of `exact_extract(..., fun = "frac")` (`frac_<code>`) in the
+   installed **exactextractr** version.
+2. `landscapemetrics::calculate_lsm()` arguments and `edge_depth` units
+   (Step 9).
+3. **Rangeland** is used as the proxy for *Shrub* in transition covariates —
+   the Esri legend has no dedicated shrub class (Step 8).
+4. `TARGET_CRS` = EPSG:32750, chosen to match the admin shapefile.
+:::
+
+## Load Libraries
+
+```{r libraries, warning=FALSE, message=FALSE}
+library(terra)
+library(sf)
+library(dplyr)
+library(tidyr)
+library(purrr)
+library(stringr)
+library(readr)
+library(tibble)
+library(ggplot2)
+library(tmap)
+library(exactextractr)
+library(scales)
+library(knitr)
+library(landscapemetrics)   # ⚠ install.packages("landscapemetrics") if not present
+```
+
+---
+
+## Configuration - paths, CRS alignment, class legend
+
+File naming convention confirmed from the scanned `LULC/` folder:
+
+- **Annual LULC** : `{TILE}_{YYYYMMDD}-{YYYYMMDD}.tif` (e.g. `49N_20170101-20180101.tif`)
+  — 3 tiles × 9 years = **27 files**. Tile codes: `49N`, `50N`, `50M`.
+- **Confidence** : `{TILE}_PROB.tif` — one per tile, classification probability/
+  confidence layer, not a time series. Excluded from the annual catalog; see Step 9
+  for a suggested use (masking or weighting low-confidence pixels).
+
+```{r config}
+WORKDIR0 <- "D:/My_Study/gee-py/kaltim_env_data"
+WORKDIR <- getwd()
+
+# ── Input directories ──────────────────────────────────────────────────────────
+# Adjust LULC_DIR if this script does not sit in the same project root as
+# 01_extract_rst.qmd / 02_extract_climate.qmd / 03_extract_spectral_env.qmd.
+LULC_DIR  <- paste0(WORKDIR0, "/LULC/")
+ADMIN_SHP <- paste0(LULC_DIR, "admin/kaltim_kabkot_2024_UTM50s.shp")
+
+# ── Output directories ─────────────────────────────────────────────────────────
+OUT_CSV       <- paste0(WORKDIR, "/data/output/csv/")
+OUT_RDS       <- paste0(WORKDIR, "/data/output/rds/")
+OUT_TIF       <- paste0(WORKDIR, "/data/output/tif/")
+OUT_TIF_MERGE <- paste0(OUT_TIF, "lulc_merged/")     # full 9-class merged, per year
+OUT_TIF_REL   <- paste0(OUT_TIF, "lulc_relevant/")   # 7 relevant classes only, per year
+
+walk(c(OUT_CSV, OUT_RDS, OUT_TIF, OUT_TIF_MERGE, OUT_TIF_REL),
+     dir.create, recursive = TRUE, showWarnings = FALSE)
+
+# ── Column names ───────────────────────────────────────────────────────────────
+DIST_NAME_COL <- "nama_kab"   # confirmed present in the .dbf; verify after loading
+
+# ── CRS alignment ──────────────────────────────────────────────────────────────
+# Confirmed from the admin .prj: WGS_1984_UTM_Zone_50S.
+TARGET_CRS <- "EPSG:32750" # crs(kaltim_utm)
+
+# Confirmed per-tile native CRS by reading each raster's embedded CRS directly
+# (these 3 tiles cover Kaltim from 3 different UTM zones/hemispheres — reprojection
+# to TARGET_CRS is required before mosaicking, unlike the single-CRS spectral script).
+TILE_CRS <- tribble(
+  ~tile, ~native_crs,
+  "49N", "EPSG:32649",
+  "50N", "EPSG:32650",
+  "50M", "EPSG:32750"
+)
+
+YEAR_START <- 2017L
+YEAR_END   <- 2025L
+YEARS      <- YEAR_START:YEAR_END
+
+# Pre/post-IKN split for change covariates (IKN groundbreaking: 2022)
+YEARS_BEFORE  <- 2017:2021
+YEARS_AFTER   <- 2022:2025
+BASELINE_YEAR <- 2017L   # reference year for cumulative transition analysis
+
+IKN_DISTRICTS <- c("KAB. PENAJAM PASER UTARA", "KAB. KUTAI KARTANEGARA")
+# ⚠ verify these strings match nama_kab exactly after loading (case/prefix sensitive)
+
+# ── Pixel geometry (10 m, confirmed from raster metadata) ──────────────────────
+PIXEL_RES_M  <- 10
+PIXEL_AREA_M2 <- PIXEL_RES_M^2         # 100
+PIXEL_AREA_HA  <- PIXEL_AREA_M2 / 1e4  # 0.01 ha/pixel
+PIXEL_AREA_KM2 <- PIXEL_AREA_M2 / 1e6  # 0.0001 km2/pixel
+
+# ── LULC class legend ───────────────────────────────────────────────────────────
+# Codes + labels confirmed against the raster's embedded colormap AND by tabulating
+# actual pixel values present in the data (codes 3 and 6 are legitimately unused —
+# not a data error). This matches Esri / Impact Observatory's 10-class Sentinel-2
+# Annual LULC legend. Re-confirm against the Living Atlas item metadata for the
+# exact version/vintage you downloaded, since Esri has revised this legend before.
+lulc_classes <- tribble(
+  ~code, ~label,                 ~hex,        ~relevant,
+  1L,    "Water",                "#419bdf",   TRUE,
+  2L,    "Trees",                "#397d49",   TRUE,
+  4L,    "Flooded vegetation",   "#7a87c6",   TRUE,
+  5L,    "Crops",                "#e49635",   TRUE,
+  7L,    "Built Area",           "#c4281b",   TRUE,
+  8L,    "Bare ground",          "#a59b8f",   TRUE,
+  9L,    "Snow/Ice",             "#a8ebff",   FALSE,
+  10L,   "Clouds",               "#616161",   FALSE,
+  11L,   "Rangeland",            "#e3e2c3",   TRUE
+)
+
+RELEVANT_CODES  <- lulc_classes |> filter(relevant) |> pull(code)   # 1,2,4,5,7,8,11
+RELEVANT_LABELS <- lulc_classes |> filter(relevant) |> pull(label)
+
+# Convenience lookup: label -> code, for readable references below
+code_of <- function(label) lulc_classes$code[lulc_classes$label == label]
+
+# ── Transition pairs of interest (development / IKN-relevant) ──────────────────
+# ⚠ "Shrub" has no dedicated Esri class — Rangeland (grass/shrub/savanna mosaic) is
+# used as the closest proxy. Confirm this is acceptable for your definition, or
+# consider dropping Forest→Shrub / Shrub→Built-up if the proxy is too coarse.
+transition_pairs <- tribble(
+  ~from_label,           ~to_label,
+  "Trees",               "Built Area",     # Forest -> Built-up
+  "Trees",               "Rangeland",      # Forest -> "Shrub" (proxy)
+  "Trees",               "Crops",          # Forest -> Cropland
+  "Rangeland",           "Built Area",     # "Shrub" -> Built-up
+  "Trees",               "Crops",
+  "Trees",               "Flooded vegetation",
+  "Crops",               "Built Area",
+  "Bare ground",         "Built Area"
+) |> distinct() |>
+  mutate(from_code = map_dbl(from_label, code_of),
+         to_code   = map_dbl(to_label,   code_of))
+
+# ── Fragmentation target class ──────────────────────────────────────────────────
+FRAGMENTATION_CODE  <- code_of("Trees")   # forest fragmentation is the priority class
+FRAGMENTATION_LABEL <- "Trees"
+```
+
+```{r legend_table, echo=FALSE}
+kable(lulc_classes, align = "l",
+      caption = "Esri 10m Annual LULC class legend — codes 1,2,4,5,7,8,11 confirmed present in the Kaltim tiles (2017–2025); 9 (Snow/Ice) essentially absent as expected for the tropics; 10 (Clouds) present in most years (residual cloud contamination — see Step 9).")
+```
+
+---
+
+## Helper Functions
+
+```{r functions}
+# ── Raw tile catalogue ──────────────────────────────────────────────────────────
+# Pattern: {TILE}_{YYYYMMDD}-{YYYYMMDD}.tif  (excludes {TILE}_PROB.tif)
+build_catalog_lulc <- function(dir, tiles = TILE_CRS$tile,
+                                year_start = YEAR_START, year_end = YEAR_END) {
+  files <- list.files(dir, pattern = "^(49N|50N|50M)_\\d{8}-\\d{8}\\.tif$",
+                       full.names = TRUE)
+  if (length(files) == 0)
+    stop("No LULC tiles found in: ", dir)
+
+  data.frame(path = files) |>
+    mutate(
+      fname       = basename(path),
+      tile        = sub("^(49N|50N|50M)_.*", "\\1", fname),
+      period_start = sub("^(49N|50N|50M)_(\\d{4})\\d{4}-\\d{8}\\.tif$", "\\2", fname),
+      year        = as.integer(period_start)
+    ) |>
+    dplyr::select(-period_start) |>
+    left_join(TILE_CRS, by = "tile") |>
+    filter(year >= year_start, year <= year_end) |>
+    arrange(year, tile)
+}
+
+# ── Validate exactly 3 tiles per year ───────────────────────────────────────────
+check_tiles_per_year <- function(cat_df, expected = length(TILE_CRS$tile)) {
+  issues <- cat_df |> count(year) |> filter(n != expected)
+  if (nrow(issues) > 0L) {
+    warning(nrow(issues), " year(s) with != ", expected, " tiles: ",
+            paste(issues$year, collapse = ", "))
+  } else {
+    message("✓ All ", n_distinct(cat_df$year), " years have exactly ",
+            expected, " tiles (", paste(TILE_CRS$tile, collapse = ", "), ").")
+  }
+}
+
+# ── Reproject (categorical: nearest-neighbour ONLY) + mosaic one year's tiles ──
+merge_year_tiles <- function(year, cat_df, boundary, target_crs = TARGET_CRS) {
+  rows <- cat_df |> filter(year == !!year)
+  if (nrow(rows) == 0) stop("No tiles for year ", year)
+
+  rasters <- lapply(seq_len(nrow(rows)), function(i) {
+    r <- rast(rows$path[i])
+    native <- rows$native_crs[i]
+    if (native != target_crs) {
+      # method = "near" is mandatory for categorical class codes — bilinear/cubic
+      # would invent fractional/non-existent class values.
+      r <- project(r, target_crs, method = "near")
+    }
+    r
+  })
+
+  merged <- if (length(rasters) == 1) rasters[[1]] else mosaic(sprc(rasters), fun = "first")
+  merged |> crop(boundary) |> mask(boundary)
+}
+
+# ── Reclassify to the 7 relevant classes only (others -> NA) ───────────────────
+reclass_relevant <- function(r, relevant_codes = RELEVANT_CODES) {
+  all_codes  <- 0:11
+  drop_codes <- setdiff(all_codes, relevant_codes)
+  if (length(drop_codes) == 0) return(r)
+  subst(r, from = drop_codes, to = NA)
+}
+
+# ── District-level class proportion / area (exactextractr fraction-of-cover) ───
+# ⚠ verify exact_extract(..., fun = "frac") column naming in your installed
+#   exactextractr version (expected: frac_<value> per distinct raster value).
+compute_class_stats <- function(r, polys, name_col, year) {
+  frac_df <- exact_extract(r, polys, fun = "frac", progress = FALSE)
+  names(frac_df) <- sub("^frac_", "", names(frac_df))   # strip prefix -> bare codes
+
+  poly_area_m2 <- as.numeric(st_area(polys))  # polygons already in TARGET_CRS (metres)
+
+  out <- frac_df |>
+    mutate(!!name_col := polys[[name_col]], area_m2 = poly_area_m2, year = year) |>
+    pivot_longer(-c(all_of(name_col), area_m2, year),
+                 names_to = "code", values_to = "frac_of_total") |>
+    mutate(code = as.integer(code)) |>
+    filter(code %in% RELEVANT_CODES) |>
+    left_join(lulc_classes |> dplyr::select(code, label), by = "code") |>
+    mutate(
+      area_ha  = round(frac_of_total * area_m2 / 1e4, 3),
+      area_km2 = round(frac_of_total * area_m2 / 1e6, 4),
+      pct_of_total_area = round(frac_of_total * 100, 3)
+    )
+
+  # Renormalised proportion excluding non-mapped area (NA nodata + Clouds + Snow/Ice)
+  # — use this version if cloud contamination should not deflate every class equally.
+  valid_frac <- out |> group_by(.data[[name_col]]) |>
+    summarise(valid_frac = sum(frac_of_total), .groups = "drop")
+
+  out |> left_join(valid_frac, by = name_col) |>
+    mutate(pct_of_mapped_area = round(frac_of_total / valid_frac * 100, 3)) |>
+    dplyr::select(-valid_frac)
+}
+
+# ── District-level land cover transition (from_year -> to_year) ────────────────
+compute_transition <- function(r_from, r_to, polys, name_col,
+                                from_year, to_year, pairs = transition_pairs) {
+  combined <- lapp(c(r_from, r_to), fun = function(a, b) a * 100 + b)
+
+  frac_df <- exact_extract(combined, polys, fun = "frac", progress = FALSE)
+  names(frac_df) <- sub("^frac_", "", names(frac_df))
+
+  poly_area_m2 <- as.numeric(st_area(polys))
+
+  long_df <- frac_df |>
+    mutate(!!name_col := polys[[name_col]], area_m2 = poly_area_m2) |>
+    pivot_longer(-c(all_of(name_col), area_m2),
+                 names_to = "combined_code", values_to = "frac_of_total") |>
+    mutate(
+      combined_code = as.integer(combined_code),
+      from_code = combined_code %/% 100,
+      to_code   = combined_code %% 100
+    ) |>
+    filter(from_code %in% RELEVANT_CODES, to_code %in% RELEVANT_CODES,
+           from_code != to_code) |>
+    left_join(lulc_classes |> dplyr::select(code, from_label = label), by = c("from_code" = "code")) |>
+    left_join(lulc_classes |> dplyr::select(code, to_label   = label), by = c("to_code"   = "code")) |>
+    mutate(
+      from_year = from_year, to_year = to_year,
+      area_ha  = round(frac_of_total * area_m2 / 1e4, 3),
+      area_km2 = round(frac_of_total * area_m2 / 1e6, 4),
+      pct_of_district_area = round(frac_of_total * 100, 3)
+    ) |>
+    dplyr::select(-combined_code)
+
+  # Flag the specific development-relevant pairs requested
+  long_df |>
+    mutate(is_key_pair = paste(from_label, to_label) %in%
+             paste(pairs$from_label, pairs$to_label))
+}
+
+# ── Landscape fragmentation metrics for one district polygon, one year ────────
+# ⚠ verify function names/arguments against your installed `landscapemetrics`
+#   version (`?calculate_lsm`, `?lsm_c_core_mn`) — drafted from training knowledge,
+#   not a live check. edge_depth is in NUMBER OF CELLS (here 1 cell = 10 m).
+compute_fragmentation_one <- function(r_relevant, poly_row, name_col, year,
+                                       target_class = FRAGMENTATION_CODE) {
+  poly_vect <- vect(poly_row)
+  r_clip <- r_relevant |> crop(poly_vect) |> mask(poly_vect)
+
+  # landscapemetrics needs a valid categorical landscape; skip empty/all-NA clips
+  if (all(is.na(values(r_clip)))) {
+    return(tibble(!!name_col := poly_row[[name_col]], year = year,
+                  metric = NA_character_, value = NA_real_))
+  }
+
+  lsm_out <- tryCatch(
+    calculate_lsm(
+      r_clip,
+      level    = "class",
+      metric   = c("np", "pd", "area_mn", "ed", "core_mn"),
+      classes  = target_class,
+      edge_depth = 1,        # 1 cell = 10 m core-area buffer; adjust if a different
+      directions = 8         # ecological "edge" depth is intended
+    ),
+    error = function(e) {
+      warning("landscapemetrics failed for ", poly_row[[name_col]], " ", year, ": ",
+              conditionMessage(e))
+      NULL
+    }
+  )
+
+  if (is.null(lsm_out)) {
+    return(tibble(!!name_col := poly_row[[name_col]], year = year,
+                  metric = NA_character_, value = NA_real_))
+  }
+
+  lsm_out |>
+    transmute(!!name_col := poly_row[[name_col]], year = year,
+              metric = metric, value = value)
+}
+
+# ── Loop fragmentation across all districts for one year ──────────────────────
+compute_fragmentation_year <- function(r_relevant, districts_sf, name_col, year) {
+  message("  Fragmentation metrics ", year, " — ", nrow(districts_sf), " districts...")
+  map_dfr(seq_len(nrow(districts_sf)), function(i) {
+    compute_fragmentation_one(r_relevant, districts_sf[i, ], name_col, year)
+  })
+}
+
+# ── Pre/post-IKN or year-over-year change on any long-format metric table ─────
+compute_delta <- function(df, value_col, name_col = DIST_NAME_COL,
+                           years_before = YEARS_BEFORE, years_after = YEARS_AFTER) {
+  before <- df |> filter(year %in% years_before) |>
+    group_by(.data[[name_col]], label) |>
+    summarise(before = mean(.data[[value_col]], na.rm = TRUE), .groups = "drop")
+
+  after <- df |> filter(year %in% years_after) |>
+    group_by(.data[[name_col]], label) |>
+    summarise(after = mean(.data[[value_col]], na.rm = TRUE), .groups = "drop")
+
+  left_join(before, after, by = c(name_col, "label")) |>
+    mutate(delta = after - before,
+           delta_pct_pts = if (grepl("pct", value_col)) delta else NA_real_)
+}
+
+# ── Year-over-year lag (e.g., built-up growth) on a wide district x year table ─
+compute_yoy_growth <- function(df, value_col, name_col = DIST_NAME_COL) {
+  df |>
+    arrange(.data[[name_col]], year) |>
+    group_by(.data[[name_col]]) |>
+    mutate(growth = .data[[value_col]] - lag(.data[[value_col]])) |>
+    ungroup()
+}
+```
+
+---
+
+## Load Boundaries
+
+```{r boundaries}
+message("Loading admin boundary...")
+districts <- st_read(ADMIN_SHP, quiet = TRUE)
+
+message("Districts: ", nrow(districts), " | cols (first 10): ",
+        paste(head(names(districts), 10), collapse = ", "))
+message("nama_kab values: ", paste(districts[[DIST_NAME_COL]], collapse = " | "))
+# ⚠ verify DIST_NAME_COL values above match IKN_DISTRICTS strings in Step 1 config
+
+# Already EPSG:32750 per the .prj, but st_transform is a harmless no-op if so
+districts <- st_transform(districts, TARGET_CRS)
+kaltim_boundary <- st_union(districts) |> vect()
+
+message("Boundary CRS: ", crs(kaltim_boundary, proj = TRUE))
+```
+
+---
+
+## 1. Data recapitulation 
+
+```{r lulc_inventory}
+lulc_cat <- build_catalog_lulc(LULC_DIR)
+message("LULC tiles found: ", nrow(lulc_cat), " (expected ",
+        length(TILE_CRS$tile) * length(YEARS), ")")
+check_tiles_per_year(lulc_cat)
+knitr::kable(lulc_cat |> dplyr::select(year, tile, native_crs, fname))
+```
+
+## 2. Inventory tiles & merge by year
+
+```{r lulc_merge_by_year}
+message("Merging tiles per year (reproject to ", TARGET_CRS, ", mosaic, crop/mask)...")
+
+merged_paths <- map_chr(YEARS, function(yr) {
+  out_path <- file.path(OUT_TIF_MERGE, paste0("lulc_merged_", yr, ".tif"))
+
+  if (!file.exists(out_path)) {
+    r <- merge_year_tiles(yr, lulc_cat, kaltim_boundary)
+    writeRaster(r, out_path, datatype = "INT1U", overwrite = TRUE,
+                gdal = c("COMPRESS=LZW", "TILED=YES"))
+    message("  ✓ ", yr, " -> ", basename(out_path))
+  } else {
+    message("  · ", yr, " already exists, skipping (delete file to force re-merge).")
+  }
+  out_path
+})
+
+names(merged_paths) <- YEARS
+```
+
+## 3. Confirm rasters were written 
+
+```{r lulc_merge_audit}
+merge_check <- tibble(
+  year    = YEARS,
+  file    = basename(merged_paths),
+  size_mb = round(file.size(merged_paths) / 1024^2, 1)
+) |> mutate(status = ifelse(size_mb > 0, "OK", "EMPTY ⚠"))
+
+print(merge_check, n = Inf)
+if (all(merge_check$status == "OK")) {
+  message("✓ All ", nrow(merge_check), " merged annual LULC rasters saved to ", OUT_TIF_MERGE)
+} else {
+  warning("Empty merged rasters found — check tile paths/CRS for the flagged year(s).")
+}
+```
+
+---
+
+## 4. Read available land cover classes (empirical, per year)
+
+```{r lulc_class_freq}
+# Tabulates ACTUAL pixel values per merged raster (not just the legend) so any
+# unexpected code (e.g. a new class in a re-downloaded tile) is caught immediately.
+class_freq <- map_dfr(YEARS, function(yr) {
+  r <- rast(merged_paths[[as.character(yr)]])
+  f <- freq(r)                              # data.frame: layer, value, count
+  f$year <- yr
+  f
+})
+
+class_freq_labelled <- class_freq |>
+  rename(code = value) |>
+  left_join(lulc_classes, by = "code") |>
+  mutate(label = ifelse(is.na(label), paste0("UNRECOGNISED_CODE_", code), label)) |>
+  dplyr::select(year, code, label, count, relevant)
+
+unexpected <- class_freq_labelled |> filter(is.na(relevant) | grepl("UNRECOGNISED", label))
+if (nrow(unexpected) > 0) {
+  warning(nrow(unexpected), " unrecognised class code rows found — inspect before proceeding.")
+}
+
+write_csv(class_freq_labelled, file.path(OUT_CSV, "lulc_class_frequency_by_year.csv"))
+knitr::kable(class_freq_labelled |> filter(year == BASELINE_YEAR),
+             caption = paste("Class pixel counts,", BASELINE_YEAR))
+```
+
+---
+
+## 5. Data catalogue (raw tiles + merged outputs)
+
+```{r lulc_catalog_df}
+merged_catalog <- tibble(
+  year        = YEARS,
+  path        = merged_paths,
+  crs         = TARGET_CRS,
+  n_classes_present = map_int(YEARS, function(yr) {
+    class_freq_labelled |> filter(year == yr, relevant) |> nrow()
+  })
+)
+
+write_csv(lulc_cat |> dplyr::select(year, tile, native_crs, fname),
+          file.path(OUT_CSV, "lulc_raw_tile_catalog.csv"))
+write_csv(merged_catalog, file.path(OUT_CSV, "lulc_merged_catalog.csv"))
+
+knitr::kable(merged_catalog)
+```
+
+---
+
+## 6. Select relevant classes (Water, Trees, Flooded veg., Crops, Built Area, Bare ground, Rangeland)
+
+```{r lulc_reclass_relevant}
+relevant_paths <- map_chr(YEARS, function(yr) {
+  out_path <- file.path(OUT_TIF_REL, paste0("lulc_relevant_", yr, ".tif"))
+  if (!file.exists(out_path)) {
+    r <- rast(merged_paths[[as.character(yr)]])
+    r_rel <- reclass_relevant(r)
+    writeRaster(r_rel, out_path, datatype = "INT1U", overwrite = TRUE,
+                gdal = c("COMPRESS=LZW", "TILED=YES"))
+    message("  ✓ ", yr, " relevant-classes raster -> ", basename(out_path))
+  }
+  out_path
+})
+names(relevant_paths) <- YEARS
+```
+
+### Quick map - most recent year
+
+```{r lulc_map_latest}
+r_latest <- rast(relevant_paths[[as.character(YEAR_END)]])
+
+tm_shape(r_latest) +
+  tm_raster(style = "cat",
+            # palette = setNames(lulc_classes$hex[lulc_classes$relevant],
+            #                     lulc_classes$label[lulc_classes$relevant]),
+            title = "LULC class") +
+  tm_shape(st_geometry(districts)) +
+  tm_borders(col = "white", lwd = 0.6) +
+  tm_layout(main.title = paste("LULC —", YEAR_END, "(relevant classes only)"),
+            legend.outside = TRUE)
+```
+
+---
+
+## 7. District-level proportion (%) and area (ha / km²) per class per year
+
+```{r lulc_class_stats}
+message("Extracting class proportion/area per district per year — this is the")
+message("slowest step (10 m categorical extraction × 10 districts × 9 years)...")
+
+lulc_stats_long <- map_dfr(YEARS, function(yr) {
+  r <- rast(relevant_paths[[as.character(yr)]])
+  compute_class_stats(r, districts, DIST_NAME_COL, yr)
+})
+
+write_csv(lulc_stats_long, file.path(OUT_CSV, "lulc_district_annual_long.csv"))
+
+# Wide versions for direct use as model covariates ------------------------------
+lulc_area_ha_wide <- lulc_stats_long |>
+  dplyr::select(year, all_of(DIST_NAME_COL), label, area_ha) |>
+  pivot_wider(names_from = label, values_from = area_ha,
+              names_prefix = "area_ha_")
+
+lulc_pct_wide <- lulc_stats_long |>
+  dplyr::select(year, all_of(DIST_NAME_COL), label, pct_of_total_area) |>
+  pivot_wider(names_from = label, values_from = pct_of_total_area,
+              names_prefix = "pct_")
+
+write_csv(lulc_area_ha_wide, file.path(OUT_CSV, "lulc_district_annual_area_ha.csv"))
+write_csv(lulc_pct_wide,     file.path(OUT_CSV, "lulc_district_annual_pct.csv"))
+
+message("Rows — long: ", nrow(lulc_stats_long),
+        " | wide area_ha: ", nrow(lulc_area_ha_wide),
+        " | wide pct: ", nrow(lulc_pct_wide))
+```
+
+### Trend check - Built Area & Trees, IKN core districts vs. others
+
+```{r lulc_ikn_trend}
+lulc_stats_long |>
+  filter(label %in% c("Built Area", "Trees")) |>
+  mutate(group = ifelse(.data[[DIST_NAME_COL]] %in% IKN_DISTRICTS,
+                         "IKN Core Districts", "Other Districts")) |>
+  group_by(year, label, group) |>
+  summarise(mean_pct = mean(pct_of_total_area, na.rm = TRUE), .groups = "drop") |>
+  ggplot(aes(x = year, y = mean_pct, color = group)) +
+  geom_line(linewidth = 1) +
+  geom_point(size = 2) +
+  facet_wrap(~label, scales = "free_y") +
+  scale_color_manual(values = c("IKN Core Districts" = "#d6604d",
+                                "Other Districts"    = "#4393c3")) +
+  labs(title = "Built Area vs. Trees - % of district area, IKN core vs. others",
+       subtitle = "Esri Living Atlas 10-m (2017-2025)", x = NULL, y = "% of district area", color = NULL) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "top", plot.title = element_text(face = "bold"))
+```
+
+---
+
+## 8. Land cover transition (development / IKN indicator)
+
+```{r lulc_transitions}
+message("Computing consecutive year-over-year transitions...")
+transitions_yoy <- map_dfr(seq_len(length(YEARS) - 1), function(i) {
+  y1 <- YEARS[i]; y2 <- YEARS[i + 1]
+  r1 <- rast(relevant_paths[[as.character(y1)]])
+  r2 <- rast(relevant_paths[[as.character(y2)]])
+  compute_transition(r1, r2, districts, DIST_NAME_COL, y1, y2)
+})
+
+message("Computing cumulative transitions from baseline year (", BASELINE_YEAR, ")...")
+r_baseline <- rast(relevant_paths[[as.character(BASELINE_YEAR)]])
+transitions_cumulative <- map_dfr(setdiff(YEARS, BASELINE_YEAR), function(yr) {
+  r_yr <- rast(relevant_paths[[as.character(yr)]])
+  compute_transition(r_baseline, r_yr, districts, DIST_NAME_COL, BASELINE_YEAR, yr)
+})
+
+write_csv(transitions_yoy,        file.path(OUT_CSV, "lulc_transition_yoy.csv"))
+write_csv(transitions_cumulative, file.path(OUT_CSV, "lulc_transition_from_baseline.csv"))
+
+# Key development-relevant pairs only, cumulative from baseline — the headline table
+key_transitions <- transitions_cumulative |>
+  filter(is_key_pair) |>
+  select(to_year, all_of(DIST_NAME_COL), from_label, to_label, area_ha, area_km2,
+         pct_of_district_area)
+
+write_csv(key_transitions, file.path(OUT_CSV, "lulc_transition_key_pairs.csv"))
+knitr::kable(key_transitions |> filter(to_year == YEAR_END),
+             caption = paste("Cumulative transitions", BASELINE_YEAR, "->", YEAR_END))
+```
+
+### Forest → Built-up trend, IKN core vs. other districts
+
+```{r lulc_transition_trend}
+transitions_cumulative |>
+  filter(from_label == "Trees", to_label == "Built Area") |>
+  mutate(group = ifelse(.data[[DIST_NAME_COL]] %in% IKN_DISTRICTS,
+                         "IKN Core Districts", "Other Districts")) |>
+  group_by(to_year, group) |>
+  summarise(mean_ha = mean(area_ha, na.rm = TRUE), .groups = "drop") |>
+  ggplot(aes(x = to_year, y = mean_ha, color = group)) +
+  geom_line(linewidth = 1) + geom_point(size = 2) +
+  scale_color_manual(values = c("IKN Core Districts" = "#d6604d",
+                                "Other Districts"    = "#4393c3")) +
+  labs(title = paste("Cumulative Forest -> Built-up area since", BASELINE_YEAR),
+       x = "Year", y = "Mean area converted (ha)", color = NULL) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "top", plot.title = element_text(face = "bold"))
+```
+
+---
+
+## 9. Additional covariates: delta change, built-up growth, fragmentation
+
+### 9a. Year-over-year delta (all relevant classes)
+
+```{r lulc_delta_yoy}
+lulc_delta_yoy <- lulc_pct_wide |>
+  pivot_longer(-c(year, all_of(DIST_NAME_COL)), names_to = "class_col", values_to = "pct") |>
+  compute_yoy_growth("pct", DIST_NAME_COL) |>
+  rename(pct_delta_yoy = growth)
+
+write_csv(lulc_delta_yoy, file.path(OUT_CSV, "lulc_delta_yoy_pct.csv"))
+```
+
+### 9b. Pre/post-IKN change (2017–2021 mean vs. 2022–2025 mean)
+
+```{r lulc_delta_ikn}
+lulc_delta_ikn <- compute_delta(lulc_stats_long, "pct_of_total_area", DIST_NAME_COL)
+write_csv(lulc_delta_ikn, file.path(OUT_CSV, "lulc_delta_pre_post_ikn.csv"))
+knitr::kable(lulc_delta_ikn |> filter(label %in% c("Trees", "Built Area")) |>
+               arrange(label, desc(delta)))
+```
+
+### 9c. Built-up growth: Built(t) − Built(t−1)
+
+```{r lulc_builtup_growth}
+builtup_growth <- lulc_area_ha_wide |>
+  dplyr::select(year, all_of(DIST_NAME_COL), area_ha_built = `area_ha_Built Area`) |>
+  compute_yoy_growth("area_ha_built", DIST_NAME_COL) |>
+  rename(builtup_growth_ha = growth)
+
+write_csv(builtup_growth, file.path(OUT_CSV, "lulc_builtup_growth_ha.csv"))
+```
+
+### 9d. Forest fragmentation (Trees class): patch count, edge density, patch density, mean patch size, core area
+
+```{r lulc_fragmentation}
+# ⚠ This is the heaviest step (per-district raster clip + landscapemetrics per
+#   district per year). Consider running per-year in separate sessions if it's slow,
+#   or subsetting `districts` to test on 1–2 polygons first.
+fragmentation_long <- map_dfr(YEARS, function(yr) {
+  r <- rast(relevant_paths[[as.character(yr)]])
+  compute_fragmentation_year(r, districts, DIST_NAME_COL, yr)
+})
+
+fragmentation_wide <- fragmentation_long |>
+  pivot_wider(names_from = metric, values_from = value)
+
+write_csv(fragmentation_long,  file.path(OUT_CSV, "lulc_forest_fragmentation_long.csv"))
+write_csv(fragmentation_wide, file.path(OUT_CSV, "lulc_forest_fragmentation_wide.csv"))
+
+# Metric key (landscapemetrics naming, class-level):
+#   np       = number of forest patches
+#   pd       = patch density (patches per 100 ha)
+#   area_mn  = mean patch size (ha)
+#   ed       = edge density (m / ha)
+#   core_mn  = mean core forest area per patch (ha, edge_depth = 1 cell = 10 m)
+knitr::kable(head(fragmentation_wide, 10))
+```
+
+### 9e. Other candidate covariates worth considering (recommendation, not yet computed)
+
+The following are plausible additional LULC-derived covariates for malaria/dengue
+transmission risk that are **not yet implemented above** — flagging for your
+decision rather than assuming they belong in the model:
+
+- **Distance to forest edge / distance to nearest deforestation patch** — often a
+  stronger predictor of forest-fringe malaria exposure (*Anopheles* biting behaviour)
+  than % forest cover alone. Would need a distance-to-edge raster per year
+  (`terra::distance()` on a forest/non-forest binary mask), then district mean/min.
+- **Deforestation frontier intensity** — count of NEW forest-loss patches per year
+  (not just cumulative area), which may track construction-worker in-migration
+  timing more closely than area-based delta.
+- **Built-up patch count / new settlement fragmentation** — analogous
+  `landscapemetrics` class-level metrics applied to Built Area instead of Trees;
+  relevant to dengue (*Aedes* breeds in peri-domestic containers, so *fragmented*
+  new settlement growth near forest may matter more than total built-up area).
+- **Water body class dynamics (open water + flooded vegetation)** — proportion
+  and patch count of Water/Flooded vegetation classes as a proxy for standing-water
+  vector breeding habitat; you already extract these as relevant classes in Step 7,
+  but haven't yet computed their fragmentation/patch metrics the way Trees is
+  handled in 9d — consider mirroring 9d for class codes 1 and 4 if breeding-habitat
+  patchiness is a hypothesised pathway.
+- **Classification confidence weighting** — the `{TILE}_PROB.tif` layers (excluded
+  from the main pipeline above) could be used to flag or down-weight
+  low-confidence pixels/districts, which matters most for classes prone to
+  confusion (Built Area vs. Bare ground; Crops vs. Rangeland) rather than
+  well-separated classes like Water/Trees.
+- **Landscape diversity indices** (Shannon diversity index, contagion) at the
+  district level — captures overall landscape heterogeneity in one number;
+  `landscapemetrics::lsm_l_shdi()` / `lsm_l_contag()` (landscape-level, all
+  classes at once) would complement the class-specific fragmentation metrics above.
+
+⚠ None of the above should be added to a model without checking collinearity
+against the spectral/climate covariates already extracted in
+`03_extract_spectral_env.qmd` (NDVI/EVI already correlate strongly with Trees %;
+NTL already correlates with Built Area %) — a VIF check across the combined
+covariate table is recommended before final model specification.
+
+---
+
+## Append to covariates.RDS / covariates.csv
+
+```{r save_rds}
+existing_rds <- file.path(OUT_RDS, "covariates.RDS")
+
+if (!file.exists(existing_rds)) {
+  message("covariates.RDS not found — run 01_extract_rst.qmd first, then re-run this block.")
+} else {
+  covariate_shp <- readRDS(existing_rds)
+
+  lulc_mean_kab <- lulc_pct_wide |>
+    group_by(.data[[DIST_NAME_COL]]) |>
+    summarise(across(starts_with("pct_"), ~ mean(.x, na.rm = TRUE),
+                      .names = "{.col}_mean"), .groups = "drop")
+
+  builtup_growth_mean <- builtup_growth |>
+    group_by(.data[[DIST_NAME_COL]]) |>
+    summarise(builtup_growth_ha_mean = mean(builtup_growth_ha, na.rm = TRUE),
+              .groups = "drop")
+
+  fragmentation_mean <- fragmentation_wide |>
+    group_by(.data[[DIST_NAME_COL]]) |>
+    summarise(across(c(np, pd, area_mn, ed, core_mn), ~ mean(.x, na.rm = TRUE),
+                      .names = "forest_{.col}_mean"), .groups = "drop")
+
+  covariate_shp <- covariate_shp |>
+    left_join(lulc_mean_kab,        by = setNames(DIST_NAME_COL, "nama_kab")) |>
+    left_join(builtup_growth_mean,  by = setNames(DIST_NAME_COL, "nama_kab")) |>
+    left_join(fragmentation_mean,   by = setNames(DIST_NAME_COL, "nama_kab"))
+
+  saveRDS(covariate_shp, existing_rds)
+  message("✓ covariates.RDS updated with LULC covariates.")
+  message("  All columns: ", paste(names(covariate_shp), collapse = ", "))
+}
+```
+
+```{r save_csv}
+existing_csv <- file.path(OUT_CSV, "covariates.csv")
+if (file.exists(existing_csv)) {
+  covariate_csv <- read_csv(existing_csv, show_col_types = FALSE)
+
+  covariate_csv <- covariate_csv |>
+    left_join(lulc_pct_wide,     by = c("year", "nama_kab")) |>
+    left_join(lulc_area_ha_wide, by = c("year", "nama_kab")) |>
+    left_join(builtup_growth |> select(year, all_of(DIST_NAME_COL), builtup_growth_ha),
+              by = c("year", "nama_kab")) |>
+    left_join(fragmentation_wide, by = c("year", "nama_kab"))
+
+  write_csv(covariate_csv, existing_csv)
+  message("✓ covariates.csv updated with LULC covariates.")
+} else {
+  message("covariates.csv not found — run 01_extract_rst.qmd first, then re-run this block.")
+}
+```
+

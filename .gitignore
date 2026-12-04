@@ -1,0 +1,12 @@
+/.quarto/
+**/*.quarto_ipynb
+
+_freeze
+docs
+_book
+data
+outputs
+tbr
+*.docx
+
+R/old

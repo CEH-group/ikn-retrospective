@@ -1,0 +1,44 @@
+# Recommendations
+
+```{r root-dir-ch12, include=FALSE}
+knitr::opts_knit$set(root.dir = normalizePath(".."))
+```
+
+This appendix summarizes critical data-quality corrections already built into the pipeline (Step 13) and highlights methodological extensions recommended to strengthen causal inference and manuscript readiness.
+
+## 1. Critical Corrections Automatically Enforced by the Pipeline
+
+1. **Spatial Adjacency Alignment (`nb_aligned.graph`):** The original `data/nb.graph` followed `admin_shp.RDS` row ordering (`1 = Berau, ..., 8 = Balikpapan`), whereas `district_idx` in the CSV panel is alphabetical (`1 = Balikpapan, 2 = Berau, ..., 10 = Samarinda`). `R/00_setup_and_prep.R` aligns the polygon object and regenerates `outputs/graphs/nb_aligned.graph` with verified 1:1 node correspondence.
+2. **Exclusion of the 2023 Esri LULC Artifact:** `esri_pct_trees` jumped anomalously by +40–50 percentage points in 2023 across all 10 districts before reverting in 2024. Land-cover modeling therefore relies exclusively on **MapBiomas Collection 4** and **JRC TMF**.
+3. **Deforestation Sign Consistency (`mb_forest_loss_pos`):** Raw `forest_loss_pp` is defined as $\text{Forest}(t) - \text{Forest}(t-1)$ (negative = loss). The pipeline creates `mb_forest_loss_pos = -forest_loss_pp` so positive IRR changes consistently reflect greater forest loss.
+4. **Identical Evaluation Sample Across Lag Models (Steps 8–11):** All lag 0–6 and DLNM models are fitted on the identical complete-case window (`time_idx >= 7`, July 2015 – December 2024, $n = 1,140$) so DIC and WAIC comparisons are unaffected by differing sample sizes.
+
+## 2. Recommended Sensitivity Analyses & Extensions
+
+| Priority | Recommended Addition / Check | Methodological Rationale & Implementation Path |
+|---|---|---|
+| **High** | **BPS Population Offset Sensitivity Analysis (`population_by_bps.RDS`)** | Seventy of 100 district–year population entries differ between the CSV panel and `data/rds/population_by_bps.RDS` (notably PPU in 2024: 183,043 vs. 267,690, +46% due to IKN workforce migration). Re-running Steps 10–11 with the BPS offset verifies whether IKN DiD IRR estimates are robust to denominator updates. |
+| **High** | **Post-RE Malaria Likelihood Sensitivity (`zeroinflatednbinomial0` vs. `nbinomial`)** | Without RE (Step 2), `zeroinflatednbinomial0` strongly outperformed `nbinomial` due to 14.8% zeros driven by inter-district disparity. Once spatial (BYM/BYM2) and temporal REs are included, `nbinomial` may capture those zeros without a separate hurdle parameter; reporting both in supplementary tables is best Bayesian practice. |
+| **High** | **COVID-19 Surveillance Disruption Indicator (2020–2021)** | Pandemic disruptions sharply depressed reported Dengue counts in 2020–2021 (2,412–2,895 cases). Adding a sensitivity indicator for `covid_period (2020–2021)` prevents downward distortion of the Pre-IKN baseline and disentangles post-COVID rebound from post-2022 IKN construction effects. |
+| **High** | **Leave-One-District-Out / PPU-Specific Disaggregation for Malaria** | PPU contributes **44.7%** of all East Kalimantan malaria cases (9,948 of 22,248) and is one of only two `is_ikn = TRUE` districts. Separating PPU vs. Kukar interaction terms clarifies whether the IKN signal is driven exclusively by PPU (Sepaku) or shared across the broader IKN buffer zone. |
+| **Medium** | **Embedding DLNM (`humidity_z`) Inside the Final Dengue RE Model** | In Step 8, `DLNM: humidity_z` outperformed both single-lag ($\Delta\text{WAIC} = -119.3$) and multi-lag ($\Delta\text{WAIC} = -62.8$) climate specifications. Incorporating `crossbasis_inla` humidity or `cov_nl(..., model = "rw2")` directly alongside the final spatio-temporal RE is an ideal extension for climate-health publication. |
+| **Medium** | **Outbreak Exceedance Probabilities** | Posterior marginals or PPD draws in R-INLA directly yield $P(\text{IRR}_{it} > 1.5 \mid \mathbf{y})$ or $P(\text{Incidence}_{it} > \tau \mid \mathbf{y})$ to map actionable high-risk hotspots for East Kalimantan public health surveillance. |
+| **Medium** | **Sub-District (Kecamatan) Resolution for Targeted IKN Assessment** | `data/shp/Kaltim_Kec_Kemendagri_2024.shp` is already available. With only $N = 10$ districts, ecological aggregation dilutes localized IKN impacts centered in Sepaku sub-district; once sub-district surveillance data are obtained, the modular `R/` pipeline can be reused directly. |
+| **Low** | **Audit 6 Malaria Species-Sum Discrepancies & Flowchart Slide Counts** | Reconcile the 6 rows where `sum(species) != malaria_cases` (notably PPU Feb 2020: 233 vs. 155) and harmonize minor count discrepancies in `Covariate_Data_Collection_Flowchart.md` (1,320 vs. 1,200 rows; 2015–2025 vs. 2015–2024) prior to submission. |
+| **Low** | **Direct `GHRpredict` Integration Upon Release** | Once `GHRpredict` is installed, the native `GHRmodels` objects stored in `outputs/data/step11_ikn_evaluation.rds` can be passed directly into its cross-validation and forecasting routines. |
+
+## 3. Full Reproducibility & Rendering Instructions
+
+Because all modeling outputs are already cached in `outputs/data/` (`.rds` and `.RData`), rendering the English Quarto book requires only:
+
+```bash
+cd book_en
+quarto render
+```
+
+To recompute the entire Bayesian R-INLA pipeline from scratch prior to rendering:
+
+```bash
+Rscript scripts/run_all.R
+cd book_en && quarto render
+```

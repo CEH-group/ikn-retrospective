@@ -1,0 +1,126 @@
+# Univariate Covariate Screening 
+
+This chapter executes the crucial first stage of covariate selection: each standardized covariate (`_z`, yielding Incidence Rate Ratios per **+1 SD**) is tested **individually without random effects** (`outcome ~ 1 + x_z + offset(log(population))`) via `GHRmodel::cov_uni()`, `write_inla_formulas()`, and `fit_models()`, and benchmarked against the **Null model (`outcome ~ 1`)** using **DIC**, **ΔDIC**, **WAIC**, **ΔWAIC**, **LMS (CPO)**, **deviance $R^2$**, and **IRR (95% CrI)**.
+
+IKN policy indicators are intentionally omitted here to ensure that the hypothesis testing for the IKN in Chapter [IKN Effect](11_ikn_impact_and_validation.qmd) remains clean.
+
+```{r setup-ch7}
+source("R/00_setup_and_prep.R")
+source("R/02_inla_gof_helpers.R")
+source("R/04_cov_lag_dlnm_helpers.R")
+
+step07_uni <- readRDS("outputs/data/step07_univariate_cov.rds")
+```
+
+## Univariate covariate ranking (no RE)
+
+A covariate passes initial screening when it improves both **WAIC** and **DIC** relative to the Null model by at least 2 points ($\Delta\text{WAIC} < -2$ and $\Delta\text{DIC} < -2$).
+
+::: {.panel-tabset}
+
+### Malaria - Full table (`r length(step07_uni$malaria$selected_raw)` passed)
+
+```{r tbl-uni-mal}
+fmt_tbl(
+  step07_uni$malaria$gof,
+  caption = "Univariate Covariate Screening Without RE - Malaria (Ranked by Lowest WAIC)",
+  digits = 3,
+  scroll = TRUE
+)
+```
+
+### Dengue - Full table (`r length(step07_uni$dengue$selected_raw)` passed)
+
+```{r tbl-uni-den}
+fmt_tbl(
+  step07_uni$dengue$gof,
+  caption = "Univariate Covariate Screening Without RE - Dengue (Ranked by Lowest WAIC)",
+  digits = 3,
+  scroll = TRUE
+)
+```
+
+:::
+
+## Top 20 Univariate Covariates by ΔWAIC & IRR Forest Plots
+
+::: {.panel-tabset}
+
+### Malaria - Top 20 ΔWAIC vs. Null
+
+```{r fig-uni-waic-mal, fig.height=7}
+top20_mal <- step07_uni$malaria$gof |>
+  dplyr::filter(covariate != "Null (Intercept)") |>
+  dplyr::slice(1:20)
+
+ggplot2::ggplot(top20_mal, ggplot2::aes(x = stats::reorder(covariate, -waic_vs_first), y = waic_vs_first, fill = credible_nonzero)) +
+  ggplot2::geom_col(alpha = 0.9) +
+  ggplot2::coord_flip() +
+  ggplot2::geom_hline(yintercept = -2, linetype = "dashed", color = "grey30") +
+  ggplot2::scale_fill_manual(values = c("TRUE" = "#c53030", "FALSE" = "#a0aec0"), name = "95% CrI ≠ 1") +
+  ggplot2::labs(
+    title = "Malaria — Top 20 Univariate Covariates (ΔWAIC vs. Null, No RE)",
+    x = NULL, y = "ΔWAIC relative to Null (more negative = better fit)"
+  ) +
+  theme_kaltim()
+```
+
+### Malaria - IRR Forest Plot (Top 15)
+
+```{r fig-uni-irr-mal, fig.height=6.5}
+top15_mal <- top20_mal |> dplyr::slice(1:15)
+ggplot2::ggplot(top15_mal, ggplot2::aes(x = stats::reorder(covariate, irr), y = irr, ymin = irr_lci, ymax = irr_uci)) +
+  ggplot2::geom_hline(yintercept = 1, linetype = "dashed", color = "#c53030") +
+  ggplot2::geom_pointrange(color = "#2b6cb0", size = 0.6) +
+  ggplot2::coord_flip() +
+  ggplot2::scale_y_log10() +
+  ggplot2::labs(
+    title = "Malaria — Univariate IRR (per +1 SD, 95% CrI, Log Scale)",
+    x = NULL, y = "Incidence Rate Ratio (IRR)"
+  ) +
+  theme_kaltim()
+```
+
+### Dengue - Top 20 ΔWAIC vs. Null
+
+```{r fig-uni-waic-den, fig.height=7}
+top20_den <- step07_uni$dengue$gof |>
+  dplyr::filter(covariate != "Null (Intercept)") |>
+  dplyr::slice(1:20)
+
+ggplot2::ggplot(top20_den, ggplot2::aes(x = stats::reorder(covariate, -waic_vs_first), y = waic_vs_first, fill = credible_nonzero)) +
+  ggplot2::geom_col(alpha = 0.9) +
+  ggplot2::coord_flip() +
+  ggplot2::geom_hline(yintercept = -2, linetype = "dashed", color = "grey30") +
+  ggplot2::scale_fill_manual(values = c("TRUE" = "#2b6cb0", "FALSE" = "#a0aec0"), name = "95% CrI ≠ 1") +
+  ggplot2::labs(
+    title = "Dengue — Top 20 Univariate Covariates (ΔWAIC vs. Null, No RE)",
+    x = NULL, y = "ΔWAIC relative to Null (more negative = better fit)"
+  ) +
+  theme_kaltim()
+```
+
+### Dengue - IRR Forest Plot (Top 15)
+
+```{r fig-uni-irr-den, fig.height=6.5}
+top15_den <- top20_den |> dplyr::slice(1:15)
+ggplot2::ggplot(top15_den, ggplot2::aes(x = stats::reorder(covariate, irr), y = irr, ymin = irr_lci, ymax = irr_uci)) +
+  ggplot2::geom_hline(yintercept = 1, linetype = "dashed", color = "#c53030") +
+  ggplot2::geom_pointrange(color = "#2b6cb0", size = 0.6) +
+  ggplot2::coord_flip() +
+  ggplot2::scale_y_log10() +
+  ggplot2::labs(
+    title = "Dengue — Univariate IRR (per +1 SD, 95% CrI, Log Scale)",
+    x = NULL, y = "Incidence Rate Ratio (IRR)"
+  ) +
+  theme_kaltim()
+```
+
+:::
+
+## Summary of univariate covariate screening
+
+- **Malaria:** `r length(step07_uni$malaria$selected_raw)` out of `r nrow(step07_uni$malaria$gof) - 1` candidate covariates improved both WAIC and DIC over the Null model ($\Delta\text{WAIC} < -2$). Top-ranked predictors: `r paste(head(step07_uni$malaria$selected_raw, 5), collapse = ", ")`.
+- **Dengue:** `r length(step07_uni$dengue$selected_raw)` out of `r nrow(step07_uni$dengue$gof) - 1` candidate covariates improved both WAIC and DIC over the Null model ($\Delta\text{WAIC} < -2$). Top-ranked predictors: `r paste(head(step07_uni$dengue$selected_raw, 5), collapse = ", ")`.
+- Monthly climatic predictors are next investigated with dedicated **1–6 month lag structures and DLNMs** in Chapter [Lagged Climate Covariates & DLNM](08_lagged_and_dlnm.qmd), before entering joint multivariate selection with the retained land-cover, terrain, and socio-urban covariates in the next chapter.
+

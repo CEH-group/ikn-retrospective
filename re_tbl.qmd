@@ -1,0 +1,185 @@
+---
+title: "re_tbl"
+format: html
+---
+
+## Random-effects
+
+Konvensi dalam tabel:
+
+Setiap formula otomatis diberi prefix `outcome_col ~ 1 + ...` dan `offset = log(population)`. `gp = 'outputs/graphs/nb_aligned.graph'` (graf ketetanggaan Queen 10 kabupaten/kota Kalimantan Timur dari R/00_setup_and_prep.R). Indeks yang dipakai: `time_idx` (`1-120`), `month_idx` (`1-12`), `year_idx` / `year_idx2` (`1-10`), `district_idx` / `district_idx2` (1-10), `st_idx` (1-1200).
+
+### 1.  Random Effect Temporal (`T0`–`T11`)
+
+| Label Model | Rincian Temporal | Rincian Spasial | Sintaks R (INLA RHS) |
+|------------------|------------------|------------------|------------------|
+| `T0_Null (Intercept only)` | Tidak ada (hanya intercept) | Tidak ada | `""` (menjadi `outcome ~ 1`) |
+| `T1_Time_IID` | IID per bulan (`time_idx` 1–120) | Tidak ada | `f(time_idx, model = 'iid', hyper = list(prec = list(prior = 'pc.prec', param = c(1, 0.01))))` |
+| `T2_Time_RW1` | Random Walk orde 1 bulanan (`time_idx`) | Tidak ada | `f(time_idx, model = 'rw1', scale.model = TRUE, hyper = list(prec = list(prior = 'pc.prec', param = c(1, 0.01))))` |
+| `T3_Time_RW2` | Random Walk orde 2 bulanan (`time_idx`) | Tidak ada | `f(time_idx, model = 'rw2', scale.model = TRUE, hyper = list(prec = list(prior = 'pc.prec', param = c(1, 0.01))))` |
+| `T4_Time_AR1` | Autoregresif orde 1 bulanan (`time_idx`) | Tidak ada | `f(time_idx, model = 'ar1', hyper = list(prec = list(prior = 'pc.prec', param = c(1, 0.01)), rho = list(prior = 'pc.cor1', param = c(0.5, 0.75))))` |
+| `T5_Month_IID + Year_IID` | Musiman IID (`month_idx`) + Tahunan IID (`year_idx`) | Tidak ada | `f(month_idx, model = 'iid', hyper = list(prec = list(prior = 'pc.prec', param = c(1, 0.01)))) + f(year_idx, model = 'iid', hyper = list(prec = list(prior = 'pc.prec', param = c(1, 0.01))))` |
+| `T6_Month_RW1_cyc + Year_IID` | Musiman RW1 siklik (`month_idx`) + Tahunan IID (`year_idx`) | Tidak ada | `f(month_idx, model = 'rw1', cyclic = TRUE, scale.model = TRUE, hyper = list(prec = list(prior = 'pc.prec', param = c(1, 0.01)))) + f(year_idx, model = 'iid', hyper = list(prec = list(prior = 'pc.prec', param = c(1, 0.01))))` |
+| `T7_Month_RW2_cyc + Year_IID` | Musiman RW2 siklik (`month_idx`) + Tahunan IID (`year_idx`) | Tidak ada | `f(month_idx, model = 'rw2', cyclic = TRUE, scale.model = TRUE, hyper = list(prec = list(prior = 'pc.prec', param = c(1, 0.01)))) + f(year_idx, model = 'iid', hyper = list(prec = list(prior = 'pc.prec', param = c(1, 0.01))))` |
+| `T8_Month_RW1_cyc + Year_RW1` | Musiman RW1 siklik (`month_idx`) + Tahunan RW1 (`year_idx`) | Tidak ada | `f(month_idx, model = 'rw1', cyclic = TRUE, scale.model = TRUE, hyper = list(prec = list(prior = 'pc.prec', param = c(1, 0.01)))) + f(year_idx, model = 'rw1', scale.model = TRUE, hyper = list(prec = list(prior = 'pc.prec', param = c(1, 0.01))))` |
+| `T9_Month_RW2_cyc + Year_RW1` | Musiman RW2 siklik (`month_idx`) + Tahunan RW1 (`year_idx`) | Tidak ada | `f(month_idx, model = 'rw2', cyclic = TRUE, scale.model = TRUE, hyper = list(prec = list(prior = 'pc.prec', param = c(1, 0.01)))) + f(year_idx, model = 'rw1', scale.model = TRUE, hyper = list(prec = list(prior = 'pc.prec', param = c(1, 0.01))))` |
+| `T10_Month_RW2_cyc + Year_AR1` | Musiman RW2 siklik (`month_idx`) + Tahunan AR1 (`year_idx`) | Tidak ada | `f(month_idx, model = 'rw2', cyclic = TRUE, scale.model = TRUE, hyper = list(prec = list(prior = 'pc.prec', param = c(1, 0.01)))) + f(year_idx, model = 'ar1', hyper = list(prec = list(prior = 'pc.prec', param = c(1, 0.01)), rho = list(prior = 'pc.cor1', param = c(0.5, 0.75))))` |
+| `T11_Time_AR1 + Month_RW2_cyc` | AR1 bulanan (`time_idx`) + Musiman RW2 siklik (`month_idx`) | Tidak ada | `f(time_idx, model = 'ar1', hyper = list(prec = list(prior = 'pc.prec', param = c(1, 0.01)), rho = list(prior = 'pc.cor1', param = c(0.5, 0.75)))) + f(month_idx, model = 'rw2', cyclic = TRUE, scale.model = TRUE, hyper = list(prec = list(prior = 'pc.prec', param = c(1, 0.01))))` |
+
+
+### 2. Random Effect Spasial (`S0`–`S5`)
+
+
+| Label Model | Rincian Temporal | Rincian Spasial | Sintaks R (INLA RHS) |
+| --- | --- | --- | --- |
+| `S0_Null (Intercept only)` | Tidak ada | Tidak ada (hanya intercept) | `""` (menjadi `outcome ~ 1`) |
+| `S1_Spatial_IID` | Tidak ada | IID tak terstruktur per kabupaten/kota (`district_idx`) | `f(district_idx, model = 'iid', hyper = list(prec = list(prior = 'pc.prec', param = c(1, 0.01))))` |
+| `S2_Spatial_Besag (ICAR)` | Tidak ada | Besag / Intrinsic CAR terstruktur (`district_idx`, graf `gp`) | `f(district_idx, model = 'besag', graph = gp, scale.model = TRUE, constr = TRUE, hyper = list(prec = list(prior = 'pc.prec', param = c(1, 0.01))))` |
+| `S3_Spatial_BesagProper` | Tidak ada | Proper CAR (`besagproper`, graf `gp`, default prior) | `f(district_idx, model = 'besagproper', graph = gp)` |
+| `S4_Spatial_BYM` | Tidak ada | BYM klasik (ICAR + IID, graf `gp`, default prior) | `f(district_idx, model = 'bym', graph = gp, scale.model = TRUE, constr = TRUE)` |
+| `S5_Spatial_BYM2 (PC prior)` | Tidak ada | BYM2 parametrisasi Riebler et al. (graf `gp`, PC prior `prec` & `phi`) | `f(district_idx, model = 'bym2', graph = gp, scale.model = TRUE, constr = TRUE, hyper = list(prec = list(prior = 'pc.prec', param = c(1, 0.01)), phi = list(prior = 'pc', param = c(0.5, 0.5))))` |
+
+
+### 3. Random Effect Spatio-Temporal (`ST0`–`ST7`)
+
+Analyzed 05_spatiotemporal_re.qmd:L1-98
+Analyzed step05_st_re_malaria.csv:L1-9
+Analyzed step05_st_re_dengue.csv:L1-9
+
+Pada Langkah 5 ([05_spatiotemporal_re.qmd](file:///d:/My_Study/retrospective/inla_pipeline_neon/05_spatiotemporal_re.qmd) dan [R/03_re_selection_helpers.R](file:///d:/My_Study/retrospective/inla_pipeline_neon/R/03_re_selection_helpers.R#L285-L352)), pemisahan antara pemenang ***separable*** dan pemenang ***overall*** bukan berarti keduanya digabung menjadi satu formula, melainkan **dua kategori kandidat struktur *spatio-temporal random effect* (ST-RE)** yang dicatat terpisah karena alasan inferensi kausal dan risiko *overfitting*:
+
+#### 1. Model *Separable* (`ST1`–`ST5`)
+- **Struktur:** Efek ruang dan efek waktu bersifat **aditif (terpisah)** tanpa suku interaksi:
+  $$\eta_{it} = \alpha + u_i \;(\text{spasial: IID/Besag/BYM/BYM2}) + \gamma_t \;(\text{temporal})$$
+- **Maknanya:** Semua kabupaten/kota diasumsikan berbagi pola tren/musiman waktu ($\gamma_t$) yang sama, dan hanya berbeda pada tingkat risiko dasar antar-kabupaten ($u_i$).
+- **Pemenang di Step 5:**
+  - **Malaria:** `ST4_Temp + Spatial_BYM` (WAIC = `8158.72`, LMS = `3.40`) — [step05_st_re_malaria.csv](file:///d:/My_Study/retrospective/inla_pipeline_neon/outputs/tables/step05_st_re_malaria.csv)
+  - **Dengue:** `ST1_Temp + Spatial_IID` (WAIC = `10294.29`, LMS = `4.29`) — [step05_st_re_dengue.csv](file:///d:/My_Study/retrospective/inla_pipeline_neon/outputs/tables/step05_st_re_dengue.csv)
+
+#### 2. Model *Overall* (`ST0`–`ST7`, mencakup *Non-Separable* / Interaksi Ruang–Waktu)
+- **Struktur:** Pemenang WAIC dari **seluruh** kandidat, termasuk dua model **non-separable** yang menambahkan suku interaksi ruang × waktu ($\delta_{it}$):
+  - **`ST6` (`TypeI_ST_IID`):** menambahkan `f(st_idx, model = 'iid')` — efek acak bebas untuk **setiap sel kabupaten × bulan**.
+  - **`ST7` (`District_Year_IID`):** menambahkan `f(year_idx2, model = 'iid', replicate = district_idx2)` — efek tahunan yang **berbeda-beda untuk tiap kabupaten/kota** (mengizinkan lonjakan lokal pada tahun tertentu, misalnya hanya di PPU atau Kutim).
+- **Pemenang *overall* di Step 5:**
+  - **Malaria:** `ST7_Temp + BYM2 + District_Year_IID` (WAIC = `7411.27`, LMS = `3.09`)
+  - **Dengue:** `ST6_Temp + BYM2 + TypeI_ST_IID` (WAIC = `8371.73`, **tetapi LMS melonjak ke `11.03`**)
+
+---
+
+#### Mengapa Keduanya Dibedakan untuk Langkah 10–11?
+
+Di [scripts/run_steps_10_11.R](file:///d:/My_Study/retrospective/inla_pipeline_neon/scripts/run_steps_10_11.R#L20-L69), pipeline **sengaja tidak langsung memakai pemenang *overall*** sebagai model utama karena dua masalah metodologis:
+
+1. **Risiko *Overfitting* pada `ST6` (Type-I cell IID):** Pada Dengue, WAIC `ST6` turun drastis tetapi **LMS melonjak dari `4.29` menjadi `11.03`**, menandakan efek acak per-sel menyerap *noise* observasi individu.
+2. **Risiko *Spatio-Temporal Confounding* pada `ST7` (District × Year IID):** Karena banyak kovariat tutupan lahan (MapBiomas/TMF) bersifat **tahunan per kabupaten** dan efek kebijakan IKN adalah interaksi **wilayah × periode (`is_ikn × is_post`)**, penambahan `District × Year IID` akan **menyerap sinyal kovariat lingkungan dan efek DiD IKN** ke dalam *random effect*.
+
+Oleh karena itu:
+- **Model *separable* terbaik** dijadikan **kerangka inferensi utama** di Langkah 10–11 (agar efek kovariat lingkungan dan dampak IKN tetap teridentifikasi).
+- **Model interaksi (`ST7` / *overall*)** dijalankan terpisah sebagai **uji sensitivitas** di Langkah 10 ([10_combined_re_covariates.qmd](file:///d:/My_Study/retrospective/inla_pipeline_neon/10_combined_re_covariates.qmd#L123-L138)) untuk melihat seberapa besar varians ruang–waktu residual yang belum dijelaskan kovariat.
+
+Pada Step 5, komponen temporal dikunci ke `best_temp_term` hasil Step 3:
+
+Malaria (`best_temp_term`): `T3_Time_RW2` → `f(time_idx, model = 'rw2', scale.model = TRUE, hyper = list(prec = list(prior = 'pc.prec', param = c(1, 0.01))))`
+
+Dengue (best_temp_term): `T11_Time_AR1 + Month_RW2_cyc` → `f(time_idx, model = 'ar1', hyper = list(prec = list(prior = 'pc.prec', param = c(1, 0.01)), rho = list(prior = 'pc.cor1', param = c(0.5, 0.75)))) + f(month_idx, model = 'rw2', cyclic = TRUE, scale.model = TRUE, hyper = list(prec = list(prior = 'pc.prec', param = c(1, 0.01))))`
+
+
+| Label Model | Rincian Temporal | Rincian Spasial & Interaksi Ruang-Waktu | Sintaks R (INLA RHS) |
+| --- | --- | --- | --- |
+| `ST0_TempOnly (No Spatial RE)` | `best_temp_term` | Tidak ada | `<best_temp_term>` |
+| `ST1_Temp + Spatial_IID` | `best_temp_term` | Spasial IID (`district_idx`) (separabel) | `<best_temp_term> + f(district_idx, model = 'iid', hyper = list(prec = list(prior = 'pc.prec', param = c(1, 0.01))))` |
+| `ST2_Temp + Spatial_Besag` | `best_temp_term` | Spasial Besag / ICAR (`district_idx`) (separabel) | `<best_temp_term> + f(district_idx, model = 'besag', graph = gp, scale.model = TRUE, constr = TRUE, hyper = list(prec = list(prior = 'pc.prec', param = c(1, 0.01))))` |
+| `ST3_Temp + Spatial_BesagProper` | `best_temp_term` | Spasial Proper CAR (`district_idx`) (separabel) | `<best_temp_term> + f(district_idx, model = 'besagproper', graph = gp)` |
+| `ST4_Temp + Spatial_BYM` | `best_temp_term` | Spasial BYM klasik (`district_idx`) (separabel) | `<best_temp_term> + f(district_idx, model = 'bym', graph = gp, scale.model = TRUE, constr = TRUE)` |
+| `ST5_Temp + Spatial_BYM2` | `best_temp_term` | Spasial BYM2 dengan PC prior (`district_idx`) (separabel) | `<best_temp_term> + f(district_idx, model = 'bym2', graph = gp, scale.model = TRUE, constr = TRUE, hyper = list(prec = list(prior = 'pc.prec', param = c(1, 0.01)), phi = list(prior = 'pc', param = c(0.5, 0.5))))` |
+| `ST6_Temp + BYM2 + TypeI_ST_IID` | `best_temp_term` | Spasial BYM2 + Interaksi Knorr-Held Tipe I IID per sel kabupaten × bulan (`st_idx`) (non-separabel) | `<best_temp_term> + f(district_idx, model = 'bym2', graph = gp, scale.model = TRUE, constr = TRUE, hyper = list(prec = list(prior = 'pc.prec', param = c(1, 0.01)), phi = list(prior = 'pc', param = c(0.5, 0.5)))) + f(st_idx, model = 'iid', hyper = list(prec = list(prior = 'pc.prec', param = c(1, 0.01))))` |
+| `ST7_Temp + BYM2 + District_Year_IID` | `best_temp_term` | Spasial BYM2 + Interaksi IID tahunan tereplikasi per kabupaten/kota (`year_idx2`, `replicate = district_idx2`) (non-separabel) | `<best_temp_term> + f(district_idx, model = 'bym2', graph = gp, scale.model = TRUE, constr = TRUE, hyper = list(prec = list(prior = 'pc.prec', param = c(1, 0.01)), phi = list(prior = 'pc', param = c(0.5, 0.5)))) + f(year_idx2, model = 'iid', replicate = district_idx2, hyper = list(prec = list(prior = 'pc.prec', param = c(1, 0.01))))` |
+
+
+
+Ringkasan Model Terpilih yang Diteruskan ke Step 10–11
+
+- **Malaria**: Model separabel terbaik = `ST4_Temp + Spatial_BYM (T3_Time_RW2 + BYM)`, dengan uji sensitivitas interaksi memakai `ST7_Temp + BYM2 + District_Year_IID` (step05_st_re_malaria.csv, run_steps_10_11.R).
+
+- **Dengue**: Model separabel terbaik = `ST1_Temp + Spatial_IID (T11_Time_AR1 + Month_RW2_cyc + Spatial_IID)`, dengan uji sensitivitas interaksi memakai `ST7_Temp + BYM2 + District_Year_IID` (step05_st_re_dengue.csv).
+
+## Fixed-effects
+
+> **Konvensi umum:**
+  > - **Likelihood:** Malaria = `zeroinflatednbinomial0`; Dengue = `nbinomial`; seluruh model menggunakan `offset = log(population)`.
+> - **Graf ketetanggaan (`gp`):** `'outputs/graphs/nb_aligned.graph'`.
+> - **Singkatan blok RE terpilih dari Step 5** (untuk keterbacaan di Tabel 3 & 4):
+  >   - `RE_MAL` (`ST4`: `T3_Time_RW2` + `BYM`):
+  >     `f(time_idx, model = 'rw2', scale.model = TRUE, hyper = list(prec = list(prior = 'pc.prec', param = c(1, 0.01)))) + f(district_idx, model = 'bym', graph = gp, scale.model = TRUE, constr = TRUE)`
+>   - `RE_DEN` (`ST1`: `T11_Time_AR1 + Month_RW2_cyc` + `IID`):
+  >     `f(time_idx, model = 'ar1', hyper = list(prec = list(prior = 'pc.prec', param = c(1, 0.01)), rho = list(prior = 'pc.cor1', param = c(0.5, 0.75)))) + f(month_idx, model = 'rw2', cyclic = TRUE, scale.model = TRUE, hyper = list(prec = list(prior = 'pc.prec', param = c(1, 0.01)))) + f(district_idx, model = 'iid', hyper = list(prec = list(prior = 'pc.prec', param = c(1, 0.01))))`
+>   - `RE_ST7_MAL` / `RE_ST7_DEN` (sensitivitas interaksi `ST7`): Temporal terbaik + `f(district_idx, model = 'bym2', graph = gp, scale.model = TRUE, constr = TRUE, hyper = list(prec = list(prior = 'pc.prec', param = c(1, 0.01)), phi = list(prior = 'pc', param = c(0.5, 0.5)))) + f(year_idx2, model = 'iid', replicate = district_idx2, hyper = list(prec = list(prior = 'pc.prec', param = c(1, 0.01))))`
+
+
+---
+  
+### 1. Fixed Effect Inisial: Screening Univariat, Lag Iklim 0–6 & DLNM (Step 6–8, Tanpa RE)
+
+Dijalankan identik untuk `malaria_cases` dan `dengue_cases` (Step 7 pada `df` $n=1.200$; Step 8 pada `df_eval` $n=1.140$).
+
+| Tahap & Label | Rincian Fixed Effect | Temporal RE | Spasial RE | Sintaks R (Formula INLA) |
+|---|---|---|---|---|
+| **Step 7 — Univariat (59 kovariat `_z`)** | **Climate (18):** `precip_z`, `temp_z`, `tmax_z`, `tmin_z`, `dewpoint_z`, `humidity_z`, `lst_day_z`, `lst_night_z`, `lst_dtr_z`, `PDSI_z`, `soil_z`, `aet_z`, `pet_z`, `vpd_z`, `def_z`, `srad_z`, `ONI_z`, `DMI_z`<br>**Veg/Wet (4):** `ndvi_z`, `evi_z`, `ndwi_z`, `tc_wetness_z`<br>**Topo (2):** `elev_z`, `twi_z`<br>**MapBiomas (19):** `mb_pct_forest_formation_z`, `mb_pct_mangrove_z`, `mb_pct_pulpwood_z`, `mb_pct_other_agriculture_z`, `mb_pct_urban_area_z`, `mb_pct_mining_pit_z`, `mb_pct_aquaculture_z`, `mb_pct_oilpalm_z`, `mb_pct_rice_paddy_z`, `mb_pct_peat_swamp_forest_z`, `mb_forest_loss_pos_z`, `mb_oilpalm_exp_pp_z`, `mb_pulpwood_exp_pp_z`, `mb_agric_exp_pp_z`, `mb_urban_exp_pp_z`, `mb_forest_edge_density_mha_z`, `mb_forest_patch_density_per100ha_z`, `mb_forest_mean_patch_area_ha_z`, `mb_forest_mean_core_area_ha_z`<br>**TMF/Frag (13):** `tmf_pct_undisturbed_z`, `tmf_pct_degraded_z`, `tmf_pct_deforested_z`, `tmf_pct_regrowth_z`, `tmf_pct_forest_broad_z`, `tmf_degradation_ratio_z`, `tmf_annual_def_pct_z`, `tmf_cumul_def_pct_z`, `frag_patch_density_mha_z`, `frag_edge_density_mha_z`, `frag_mean_patch_area_ha_z`, `frag_lpi_z`, `frag_aggregation_idx_z`<br>**Socio-Urban (3):** `pop_density_z`, `hdi_z`, `ntl_log1p_z` | Tidak ada | Tidak ada | `outcome_cases ~ 1` *(Null)* dan `outcome_cases ~ 1 + <x_z>` *(per kovariat, via `GHRmodel::cov_uni()`)* |
+| **Step 8A — Single-Lag Iklim (84 model)** | 12 variabel iklim (`precip_z`, `tmax_z`, `tmin_z`, `temp_z`, `humidity_z`, `ONI_z`, `DMI_z`, `PDSI_z`, `vpd_z`, `lst_day_z`, `lst_night_z`, `ndvi_z`) masing-masing pada lag `0` s.d. `6` (`.l1`–`.l6`) | Tidak ada | Tidak ada | `outcome_cases ~ 1 + <var_z>` dan `outcome_cases ~ 1 + <var_z>.l<k>` *(k = 1..6)* |
+| **Step 8B — Multi-Lag Iklim** | Kombinasi 2-arah, 3-arah, dan penuh dari perwakilan lag terbaik lintas 5 sumbu iklim (hujan, suhu, kelembapan/VPD, ENSO/IOD, kekeringan/vegetasi) | Tidak ada | Tidak ada | `outcome_cases ~ 1 + <axis1_lag> + <axis2_lag> [+ ...]` |
+| **Step 8C — DLNM Cross-Basis** | 7 model tunggal (`precip_z`, `temp_z`, `tmax_z`, `humidity_z`, `ONI_z`, `DMI_z`, `PDSI_z`) + 2 model gabungan (`precip_z + temp_z`, `precip_z + ONI_z`) dengan *natural spline* `df = 2` pada paparan & lag `0–6` | Tidak ada | Tidak ada | `outcome_cases ~ 1 + cb_<var>v1.l1 + cb_<var>v1.l2 + cb_<var>v2.l1 + cb_<var>v2.l2` *(kolom dari `GHRmodel::crossbasis_inla()`)* |
+  
+---
+  
+### 2. Fixed Effect Multivariat Tanpa RE (Step 9 — Full → Backward Drop-One)
+
+Dijalankan pada `df_eval` ($n = 1.140$) setelah pra-penyaringan VIF ($\le 10$); lihat [step09_multivariate_malaria.csv](file:///d:/My_Study/retrospective/inla_pipeline_neon/outputs/tables/step09_multivariate_malaria.csv) dan [step09_multivariate_dengue.csv](file:///d:/My_Study/retrospective/inla_pipeline_neon/outputs/tables/step09_multivariate_dengue.csv).
+
+| Penyakit | Label Model | Rincian Fixed Effect | Temporal RE | Spasial RE | Sintaks R (Formula INLA) |
+|---|---|---|---|---|---|
+| **Malaria** | `M0_Null (No Covariates)` | Tidak ada | Tidak ada | Tidak ada | `malaria_cases ~ 1` |
+| **Malaria** | `M1_Full (p=12)` & `M2_Parsimonious (p=12)` *(identik; 0 variabel didrop)* | 12 kovariat: 4 iklim lag + 8 LULC/vegetasi | Tidak ada | Tidak ada | `malaria_cases ~ 1 + temp_z.l2 + vpd_z.l1 + ONI_z.l6 + PDSI_z.l6 + mb_pct_pulpwood_z + mb_pct_rice_paddy_z + evi_z + tmf_cumul_def_pct_z + mb_pct_mining_pit_z + mb_pct_peat_swamp_forest_z + mb_oilpalm_exp_pp_z + mb_forest_patch_density_per100ha_z` |
+| **Dengue** | `M0_Null (No Covariates)` | Tidak ada | Tidak ada | Tidak ada | `dengue_cases ~ 1` |
+| **Dengue** | `M1_Full (p=16)` | 16 kovariat: 6 iklim lag + 10 LULC/vegetasi/frag | Tidak ada | Tidak ada | `dengue_cases ~ 1 + precip_z.l5 + tmax_z.l4 + humidity_z.l5 + ONI_z.l2 + DMI_z.l4 + PDSI_z.l2 + tmf_pct_deforested_z + mb_pulpwood_exp_pp_z + mb_pct_aquaculture_z + mb_oilpalm_exp_pp_z + frag_mean_patch_area_ha_z + mb_forest_loss_pos_z + evi_z + tmf_pct_degraded_z + mb_pct_other_agriculture_z + ndvi_z` |
+| **Dengue** | `M2_Parsimonious (p=11)` *(membuang 5 kovariat via backward drop-one)* | 11 kovariat: 5 iklim lag + 6 LULC/vegetasi/frag | Tidak ada | Tidak ada | `dengue_cases ~ 1 + tmax_z.l4 + humidity_z.l5 + ONI_z.l2 + DMI_z.l4 + PDSI_z.l2 + mb_pulpwood_exp_pp_z + mb_pct_aquaculture_z + mb_oilpalm_exp_pp_z + frag_mean_patch_area_ha_z + evi_z + ndvi_z` |
+
+---  
+
+
+### 3. Gabungan Fixed Effect + Spatio-Temporal RE — Tanpa IKN
+                                                                                                                                                                                                                                                                                      
+| Penyakit | Label Model | Rincian Fixed Effect | Temporal RE | Spasial RE | Sintaks R (Formula INLA) |
+|---|---|---|---|---|---|
+| **Malaria** | `C0_Null (Intercept only)` | Tidak ada | Tidak ada | Tidak ada | `malaria_cases ~ 1` |
+| **Malaria** | `C1_FixedOnly_Parsimonious (Step 9)` | 12 kovariat `M2` | Tidak ada | Tidak ada | `malaria_cases ~ 1 + temp_z.l2 + vpd_z.l1 + ONI_z.l6 + PDSI_z.l6 + mb_pct_pulpwood_z + mb_pct_rice_paddy_z + evi_z + tmf_cumul_def_pct_z + mb_pct_mining_pit_z + mb_pct_peat_swamp_forest_z + mb_oilpalm_exp_pp_z + mb_forest_patch_density_per100ha_z` |
+| **Malaria** | `C2_RE_Only (Step 5 Best ST-RE)` | Tidak ada | `T3_Time_RW2` (`time_idx`) | `BYM` (`district_idx`, `gp`) | `malaria_cases ~ 1 + <RE_MAL>` |
+| **Malaria** | `C3_RE + Full_Covariates (Step 9 Full)` | 12 kovariat `M1` | `T3_Time_RW2` | `BYM` | `malaria_cases ~ 1 + temp_z.l2 + vpd_z.l1 + ONI_z.l6 + PDSI_z.l6 + mb_pct_pulpwood_z + mb_pct_rice_paddy_z + evi_z + tmf_cumul_def_pct_z + mb_pct_mining_pit_z + mb_pct_peat_swamp_forest_z + mb_oilpalm_exp_pp_z + mb_forest_patch_density_per100ha_z + <RE_MAL>` |
+| **Malaria** | `C4_RE + Parsimonious_Covariates (Step 9 Final)` | 12 kovariat `M2` *(sama dgn C3)* | `T3_Time_RW2` | `BYM` | *(sama dengan `C3` di atas)* |
+| **Malaria** | **`C5_RE + Refined_Covariates (Post-Confounding Check)`** *(Terpilih ke Step 11)* | 2 kovariat tahan confounding (`mb_pct_rice_paddy_z`, `mb_pct_mining_pit_z`) | `T3_Time_RW2` | `BYM` | `malaria_cases ~ 1 + mb_pct_rice_paddy_z + mb_pct_mining_pit_z + <RE_MAL>` |
+| **Malaria** | `District_Year_Interaction_RE + Covs` *(Uji sensitivitas)* | 2 kovariat `C5` | `T3_Time_RW2` | `BYM2` + Interaksi `year_idx2` (`replicate = district_idx2`) | `malaria_cases ~ 1 + mb_pct_rice_paddy_z + mb_pct_mining_pit_z + <RE_ST7_MAL>` |
+| **Dengue** | `C0_Null (Intercept only)` | Tidak ada | Tidak ada | Tidak ada | `dengue_cases ~ 1` |
+| **Dengue** | `C1_FixedOnly_Parsimonious (Step 9)` | 11 kovariat `M2` | Tidak ada | Tidak ada | `dengue_cases ~ 1 + tmax_z.l4 + humidity_z.l5 + ONI_z.l2 + DMI_z.l4 + PDSI_z.l2 + mb_pulpwood_exp_pp_z + mb_pct_aquaculture_z + mb_oilpalm_exp_pp_z + frag_mean_patch_area_ha_z + evi_z + ndvi_z` |
+| **Dengue** | `C2_RE_Only (Step 5 Best ST-RE)` | Tidak ada | `T11`: AR1 (`time_idx`) + RW2 siklik (`month_idx`) | `IID` (`district_idx`) | `dengue_cases ~ 1 + <RE_DEN>` |
+| **Dengue** | **`C3_RE + Full_Covariates (Step 9 Full)`** *(Terpilih ke Step 11)* | 16 kovariat `M1` | `T11`: AR1 + RW2 siklik | `IID` | `dengue_cases ~ 1 + precip_z.l5 + tmax_z.l4 + humidity_z.l5 + ONI_z.l2 + DMI_z.l4 + PDSI_z.l2 + tmf_pct_deforested_z + mb_pulpwood_exp_pp_z + mb_pct_aquaculture_z + mb_oilpalm_exp_pp_z + frag_mean_patch_area_ha_z + mb_forest_loss_pos_z + evi_z + tmf_pct_degraded_z + mb_pct_other_agriculture_z + ndvi_z + <RE_DEN>` |
+| **Dengue** | `C4_RE + Parsimonious_Covariates (Step 9 Final)` | 11 kovariat `M2` | `T11`: AR1 + RW2 siklik | `IID` | `dengue_cases ~ 1 + tmax_z.l4 + humidity_z.l5 + ONI_z.l2 + DMI_z.l4 + PDSI_z.l2 + mb_pulpwood_exp_pp_z + mb_pct_aquaculture_z + mb_oilpalm_exp_pp_z + frag_mean_patch_area_ha_z + evi_z + ndvi_z + <RE_DEN>` |
+| **Dengue** | `C5_RE + Refined_Covariates (Post-Confounding Check)` | 9 kovariat *(membuang `DMI_z.l4` & `mb_pct_aquaculture_z` dari C4)* | `T11`: AR1 + RW2 siklik | `IID` | `dengue_cases ~ 1 + tmax_z.l4 + humidity_z.l5 + ONI_z.l2 + PDSI_z.l2 + mb_pulpwood_exp_pp_z + mb_oilpalm_exp_pp_z + frag_mean_patch_area_ha_z + evi_z + ndvi_z + <RE_DEN>` |
+| **Dengue** | `District_Year_Interaction_RE + Covs` *(Uji sensitivitas)* | 16 kovariat `C3` | `T11`: AR1 + RW2 siklik | `BYM2` + Interaksi `year_idx2` (`replicate = district_idx2`) | `dengue_cases ~ 1 + <16 kovariat C3> + <RE_ST7_DEN>` |
+                                                                                                                                                                                      
+---
+
+
+### 4. Evaluasi Kebijakan IKN: Tanpa IKN vs Dengan IKN (Step 11 — `IKN0`–`IKN4`)
+
+| Penyakit | Status IKN | Label Model | Rincian Fixed Effect | Temporal RE | Spasial RE | Sintaks R (Formula INLA) |
+|---|---|---|---|---|---|---|
+| **Malaria** | **Tanpa IKN** | `IKN0_Without_IKN (Step 10 Best)` | `BASE_MAL` (2 kovariat `C5`) | `T3_Time_RW2` | `BYM` | `malaria_cases ~ 1 + mb_pct_rice_paddy_z + mb_pct_mining_pit_z + <RE_MAL>` |
+| **Malaria** | **Dengan IKN** *(Post-2022 saja)* | `IKN1_Post2022_Only (is_post_num)` | `BASE_MAL` + indikator periode pasca-2022 | `T3_Time_RW2` | `BYM` | `malaria_cases ~ 1 + mb_pct_rice_paddy_z + mb_pct_mining_pit_z + is_post_num + <RE_MAL>` |
+| **Malaria** | **Dengan IKN** *(Aditif)* | `IKN2_Additive (is_ikn + is_post)` | `BASE_MAL` + zona IKN + pasca-2022 | `T3_Time_RW2` | `BYM` | `malaria_cases ~ 1 + mb_pct_rice_paddy_z + mb_pct_mining_pit_z + is_ikn_num + is_post_num + <RE_MAL>` |
+| **Malaria** | **Dengan IKN** *(DiD Utama)* | `IKN3_DiD (is_ikn * is_post)` | `BASE_MAL` + zona IKN + pasca-2022 + interaksi DiD | `T3_Time_RW2` | `BYM` | `malaria_cases ~ 1 + mb_pct_rice_paddy_z + mb_pct_mining_pit_z + is_ikn_num + is_post_num + ikn_post_interaction + <RE_MAL>` |
+| **Malaria** | **Dengan IKN** *(DiD + Mediasi)* | `IKN4_DiD_Mediation (+ForestLoss/UrbanExp)` | `BASE_MAL` + mediasi deforestasi & ekspansi urban + DiD IKN | `T3_Time_RW2` | `BYM` | `malaria_cases ~ 1 + mb_pct_rice_paddy_z + mb_pct_mining_pit_z + mb_forest_loss_pos_z + mb_urban_exp_pp_z + is_ikn_num + is_post_num + ikn_post_interaction + <RE_MAL>` |
+| **Dengue** | **Tanpa IKN** | `IKN0_Without_IKN (Step 10 Best)` | `BASE_DEN` (16 kovariat `C3`) | `T11`: AR1 + RW2 siklik | `IID` | `dengue_cases ~ 1 + <BASE_DEN> + <RE_DEN>` |
+| **Dengue** | **Dengan IKN** *(Post-2022 saja)* | `IKN1_Post2022_Only (is_post_num)` | `BASE_DEN` + indikator periode pasca-2022 | `T11`: AR1 + RW2 siklik | `IID` | `dengue_cases ~ 1 + <BASE_DEN> + is_post_num + <RE_DEN>` || **Dengue** | **Dengan IKN** *(Aditif)* | `IKN2_Additive (is_ikn + is_post)` | `BASE_DEN` + zona IKN + pasca-2022 | `T11`: AR1 + RW2 siklik | `IID` | `dengue_cases ~ 1 + <BASE_DEN> + is_ikn_num + is_post_num + <RE_DEN>` |
+| **Dengue** | **Dengan IKN** *(DiD Utama)* | `IKN3_DiD (is_ikn * is_post)` | `BASE_DEN` + zona IKN + pasca-2022 + interaksi DiD | `T11`: AR1 + RW2 siklik | `IID` | `dengue_cases ~ 1 + <BASE_DEN> + is_ikn_num + is_post_num + ikn_post_interaction + <RE_DEN>` |
+| **Dengue** | **Dengan IKN** *(DiD + Mediasi)* | `IKN4_DiD_Mediation (+ForestLoss/UrbanExp)` | `BASE_DEN` *(sudah memuat `mb_forest_loss_pos_z`)* + `mb_urban_exp_pp_z` + DiD IKN | `T11`: AR1 + RW2 siklik | `IID` | `dengue_cases ~ 1 + <BASE_DEN> + mb_urban_exp_pp_z + is_ikn_num + is_post_num + ikn_post_interaction + <RE_DEN>` |
+
+> **Validasi Rolling-Origin CV (2023–2024) pada Step 11** ([run_steps_10_11.R](file:///d:/My_Study/retrospective/inla_pipeline_neon/scripts/run_steps_10_11.R#L114-L139)) membandingkan langsung formula **`IKN0_Without_IKN (Step 10 Best)`** melawan **`IKN3_DiD (is_ikn * is_post)`** untuk kedua penyakit.

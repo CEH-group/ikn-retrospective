@@ -1,0 +1,2 @@
+/* Tabel lebar (mis. tabel hipotesis, perbandingan model) dapat digeser, tidak terpotong */
+.cell-output-display { overflow-x: auto; }

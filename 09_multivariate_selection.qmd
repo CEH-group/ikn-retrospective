@@ -1,0 +1,103 @@
+# Multivariate Selection
+
+In this chapter, the top covariates retained from **Step Univariate Screening** (non-climatic: MapBiomas/TMF land-use change, vegetation, terrain, and socio-urban variables) and **Step 8** (optimal climate lags per axis) are combined into a **full multivariate model without random effects** on the common evaluation window (`df_eval`, $n = 1,140$).
+
+Following VIF verification ($\text{VIF} \le 10$) to guarantee numerical stability of the fixed-effect design matrix, an iterative **backward drop-one (`drop1`)** procedure compares **DIC** and **WAIC** at each round until every retained predictor contributes meaningfully ($\Delta\text{WAIC} > 1.0$ if removed).
+
+
+```{r setup-ch9}
+source("R/00_setup_and_prep.R")
+source("R/02_inla_gof_helpers.R")
+source("R/04_cov_lag_dlnm_helpers.R")
+
+step09_mv <- readRDS("outputs/data/step09_multivariate.rds")
+```
+
+## Summary: Null vs. Full Multivariate vs. Parsimonious Model (No RE)
+
+::: {.panel-tabset}
+
+### Malaria - GoF summary
+
+```{r tbl-mv-sum-mal}
+fmt_tbl(
+  step09_mv$malaria$summary_gof |> dplyr::select(model_id, model_label, dic, delta_dic, waic, delta_waic, lms, mae, rmse, r2dev),
+  caption = "Comparison of Null, Full Multivariate, and Parsimonious Multivariate Models (No RE) - Malaria",
+  digits = 2
+)
+```
+
+### Dengue - GoF summary
+
+```{r tbl-mv-sum-den}
+fmt_tbl(
+  step09_mv$dengue$summary_gof |> dplyr::select(model_id, model_label, dic, delta_dic, waic, delta_waic, lms, mae, rmse, r2dev),
+  caption = "Comparison of Null, Full Multivariate, and Parsimonious Multivariate Models (No RE) - Dengue",
+  digits = 2
+)
+```
+
+:::
+
+## Round-1 drop-one diagnostics & iterative elimination log
+
+::: {.panel-tabset}
+
+### Malaria - Round-1 Drop-One
+
+```{r tbl-drop1-mal}
+fmt_tbl(
+  step09_mv$malaria$round_1_gof |> dplyr::select(model_label, dic, delta_dic_vs_full, waic, delta_waic_vs_full, lms),
+  caption = "Round-1 Drop-One Test from Full Multivariate Model - Malaria",
+  digits = 2
+)
+```
+
+### Malaria - Iterative Elimination Log
+
+```{r tbl-droplog-mal}
+fmt_tbl(step09_mv$malaria$drop_log, caption = "Iterative Backward Drop-One Elimination Log - Malaria", digits = 2)
+```
+
+### Dengue - Round-1 Drop-One
+
+```{r tbl-drop1-den}
+fmt_tbl(
+  step09_mv$dengue$round_1_gof |> dplyr::select(model_label, dic, delta_dic_vs_full, waic, delta_waic_vs_full, lms),
+  caption = "Round-1 Drop-One Test from Full Multivariate Model - Dengue",
+  digits = 2
+)
+```
+
+### Dengue - Iterative Elimination Log
+
+```{r tbl-droplog-den}
+fmt_tbl(step09_mv$dengue$drop_log, caption = "Iterative Backward Drop-One Elimination Log - Dengue", digits = 2)
+```
+
+:::
+
+## Estimated fixed-effect IRRs (Parsimonious Multivariate Model, No RE)
+
+::: {.panel-tabset}
+
+### Malaria - Multivariate IRRs (No RE)
+
+```{r tbl-mv-irr-mal}
+fmt_tbl(step09_mv$malaria$final_irr, caption = "Fixed-Effect IRR Estimates for Step 9 Retained Covariates (No RE) - Malaria", digits = 3)
+```
+
+### Dengue - Multivariate IRRs (No RE)
+
+```{r tbl-mv-irr-den}
+fmt_tbl(step09_mv$dengue$final_irr, caption = "Fixed-Effect IRR Estimates for Step 9 Retained Covariates (No RE) - Dengue", digits = 3)
+```
+
+:::
+
+## Final Covariate Sets 
+
+- **Malaria (`r length(step09_mv$malaria$selected_covs)` covariates):** `r paste(step09_mv$malaria$selected_covs, collapse = ", ")`.
+- **Dengue (`r length(step09_mv$dengue$selected_covs)` covariates):** `r paste(step09_mv$dengue$selected_covs, collapse = ", ")`.
+
+All results are stored in `outputs/data/step09_multivariate.rds` and combined with the best spatio-temporal random effect structures in Chapter 10.

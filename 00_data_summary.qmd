@@ -1,0 +1,91 @@
+---
+title: "Overview"
+subtitle: "Malaria & dengue cases + climate-environmental covariates"
+---
+
+This chapter summarizes where each model variable comes from malaria and dengue
+cases as the *outcome*, population as the *offset*, and climate–environmental
+covariates derived from satellite imagery or reanalysis. Image-acquisition
+details are in [Data Collection](00b_data_collection.qmd) and preprocessing details in
+[Data Preprocessing](00c_data_preprocessing.qmd) subchapter.
+
+## 1. Coverage
+
+| Aspect | Value |
+|-|---|
+| Area | 10 districts/cities of East Kalimantan (Kemendagri 2024 boundaries) |
+| Panel period | January 2015 – December 2024 (120 months) |
+| Analysis unit | district × month (1,200 panel rows) |
+| Outcome resolution | monthly, per district |
+
+## 2. Malaria case data
+
+- **Source**: Indonesia's National Malaria Information System (SISMAL),
+  Provincial/District Health Office.
+- **Case definition**: Confirmed cases data.
+- **Spatial-temporal resolution**: district/city x month.
+- **Period**: 2015–2024.
+- **Variable used**: monthly case count → `malaria_cases` → enters the model as a
+  *count* with offset `log(population)`.
+
+## 3. Dengue case data
+
+- **Source**: Provincial/District Health Office.
+- **Case definition**: Confirmed cases data.
+- **Spatio-temporal resolution**: district/city × month.
+- **Period**: 2015–2024.
+- **Variable**: monthly case count → `dengue_cases` → offset `log(population)`.
+
+## 4. Population (offset)
+
+- **Source**: Indonesia's Central Statistics Agency.
+- **Resolution**: yearly per district (dynamic), repeated 12× across months.
+- **Role in the model**: offset `log(population)` so that covariate
+  coefficients represent effects on **incidence**, not on raw case counts.
+
+## 5. Climate & environmental covariates: five-stage pipeline
+
+All covariates are built from satellite imagery / reanalysis using a
+five-stage flow. The numbers below summarize how many "data units" were
+processed.
+
+| Stage | Name | Content | Count | Note |
+|-|--|---|--|---|
+| 1 | Export & download | GEE 2×2 tiles + direct files | **3,435** tiles | from 10 tiled sources (+1,188 TerraClimate rasters, not tiled) |
+| 2 | Mosaic | 4 tiles → 1 province map | **1,127** province maps | one per variable × period |
+| 3 | Harmonise | CRS · crop/mask · units · classes | **2,315** analysis-ready maps | 1,127 mosaics + 1,188 TerraClimate, clipped to Kaltim |
+| 4 | Zonal statistics | per district, per period | **10** districts/cities | mean (continuous) or class share (LULC) |
+| 5 | Covariate panel | input to Step 1 | **1,200** panel rows | 10 districts × 120 months; annual values repeated ×12 |
+
+## 6. Covariate sources by temporal resolution
+
+| Monthly (120 periods) | Annual (10 periods) | Static (1 period) |
+|---|---|---|
+| MODIS NDVI · EVI (MOD13A2) | Landsat 8 NDWI · TC Wetness (dry season) | NASADEM elevation · slope · aspect |
+| MODIS LST day · night (MOD11A2) | VIIRS night-time lights | JRC TMF deforestation & degradation year |
+| ERA5-Land temperature · dew point · RH | JRC TMF annual change | JRC TMF transition map |
+| CHIRPS precipitation · TerraClimate (9 vars) | Esri 10 m LULC · MapBiomas Col-4 | JRC TMF undisturbed / degraded forest |
+
+**Modeling consequence**: only **monthly** covariates receive lags 0–6 in
+Step 7. **Annual** covariates are repeated 12× (constant within a year),
+giving them strong correlation with any yearly temporal effect. **Static**
+covariates are identifiable without a spatial random effect, but become
+**confounded with the spatial random effect** in Step 9.
+
+## 7. Key figures
+
+| Aspect | N | Note |
+|--|-:|---|
+| Data sources | **11** | satellite, reanalysis, and LULC products |
+| Tiles exported | **2,531** | plus 1,188 TerraClimate rasters (not tiled) |
+| Analysis-ready maps | **2,107** | after mosaic, clipping, and harmonisation |
+| Panel rows | **1,200** | 10 districts × 120 months, 2015–2024 |
+
+## 8. Issues carried into modeling
+
+| # | Issue | Impact | Handling |
+|-|--|--|---|
+| 1 | Cloud gaps in optical imagery | NA in some months | linear interpolation within district (LST night: 42 rows; NDVI/EVI: 5 rows) |
+| 2 | Overlapping sources | collinearity | TMF vs MapBiomas, ERA5 vs TerraClimate, NDVI vs EVI vs TCW, screened with VIF/Spearman in Step 6 |
+| 3 | Different LULC legends | cannot be merged | Esri (2017–2025) and MapBiomas (2014–2024) kept as separate covariate sets |
+| 4 | Pre-2015 for lags | Jan–Jun 2015 discarded (lag 6) | optional extraction of CHIRPS, temperature, ONI, DMI for July–December 2014 |

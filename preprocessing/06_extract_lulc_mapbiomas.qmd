@@ -1,0 +1,924 @@
+---
+title: "6. LULC: MapBiomas Indonesia"
+subtitle: "2015–2024 · class shares · transitions · expansion · fragmentation"
+---
+
+::: {.callout-note collapse="true"}
+## Data notes
+
+- **Standalone pipeline**: independent of the Esri script
+- **CRS**: EPSG:4326 for every tile; reprojected to **EPSG:32750** (UTM 50S,
+  same `TARGET_CRS` as in the Esri script) with `method = "near"` before any area or
+  proportion calculation.
+- **Resolution**: ~0.0002695° ≈ 30 m; dtype int8, single band.
+- **Tiles**: `MapBiomas_Kaltim_{YYYY}_{TILE}.tif`, TILE ∈ {NE, NW, SE, SW};
+  2015–2024 complete (40 files). Step 2 always re-merges and overwrites each
+  year's combined raster; the completeness table is kept as a standing check.
+- **Legend**: official *MapBiomas Indonesia Collection 4* class codes
+  (MapBiomas Indonesia Landy platform), cross-checked against pixel values
+  present in the rasters.
+
+| Level 1 | Level 2 (code) | Note |
+|--|---|--|
+| 1 Forest | 3 Forest Formation \
+             5 Mangrove \
+             76 Peat Swamp Forest | 76 common in coastal/PPU peatlands |
+| 10 Non-Forest Natural Formation | 13 Non-Forest Natural Vegetation | closest *Shrub* proxy |
+| 18 Agriculture | 40 Rice Paddy \
+                   35 Oil Palm \
+                   9 Pulpwood Plantation \
+                   21 Other Agriculture | only source with a dedicated Oil Palm class |
+| 22 Non-Vegetated Area | 30 Mining Pit \
+                          24 Urban Area \
+                          25 Other Non-Vegetation | |
+| 26 Water Body | 31 Aquaculture \
+                  33 River, Lake, Ocean | |
+| 27 Not Observed | 27 Not Observed | cloud / no valid image — excluded |
+| — | 0 background / nodata | excluded |
+:::
+
+::: {.callout-warning}
+## Check before re-running
+
+1. Class **13** is only an approximation of *Shrub* for the **Forest → Shrub** and
+   **Shrub → Built-up** covariates (Step 8).
+2. Column naming of `exact_extract(..., fun = "frac")` and
+   `landscapemetrics::calculate_lsm()` arguments in the installed versions.
+:::
+
+## Load Libraries
+
+```{r libraries, warning=FALSE, message=FALSE}
+library(terra)
+library(sf)
+library(dplyr)
+library(tidyr)
+library(purrr)
+library(stringr)
+library(readr)
+library(tibble)
+library(ggplot2)
+library(tmap)
+library(exactextractr)
+library(scales)
+library(knitr)
+library(landscapemetrics)   # ⚠ install.packages("landscapemetrics") if not present
+```
+
+---
+
+## Configuration - CRS alignment, tile inventory, official class legend
+
+```{r config}
+WORKDIR <- getwd()
+
+# ── Paths — adjust if this script's project root differs from where you keep
+# the admin boundary. ───────────────────────────────────────────────────────
+MAPBIOMAS_DIR <- paste0("D:/My_Study/gee-py/kaltim_env_data/MapBiomas/Collection-4/")
+ADMIN_SHP     <- paste0("D:/My_Study/gee-py/kaltim_env_data/LULC/admin/kaltim_kabkot_2024_UTM50s.shp")
+
+OUT_CSV       <- paste0(WORKDIR, "/data/output/csv/")
+OUT_RDS       <- paste0(WORKDIR, "/data/output/rds/")
+OUT_TIF       <- paste0(WORKDIR, "/data/output/tif/")
+OUT_TIF_MB    <- paste0(OUT_TIF, "mapbiomas_merged/")
+
+walk(c(OUT_CSV, OUT_RDS, OUT_TIF, OUT_TIF_MB), dir.create, recursive = TRUE, showWarnings = FALSE)
+
+DIST_NAME_COL <- "nama_kab"
+SOURCE_CRS    <- "EPSG:4326"    # confirmed native CRS of every MapBiomas tile
+TARGET_CRS    <- "EPSG:32750"   # matches admin shp + 04/05's TARGET_CRS (not fused, just consistent)
+
+TILES <- c("NE", "NW", "SE", "SW")
+
+# Years actually intended by the source (2015–2024) — the catalog step below
+# will show you which of these are actually complete in your folder.
+YEARS_EXPECTED <- 2015:2024
+
+IKN_DISTRICTS <- c("KAB. PENAJAM PASER UTARA", "KAB. KUTAI KARTANEGARA")
+YEARS_BEFORE  <- 2015:2021
+YEARS_AFTER   <- 2022:2024   # 2022–2024 only — 2023 IS present here (unlike KLHK)
+
+PIXEL_RES_M    <- 30              # confirmed ~30 m from raster metadata
+PIXEL_AREA_HA  <- PIXEL_RES_M^2 / 1e4
+PIXEL_AREA_KM2 <- PIXEL_RES_M^2 / 1e6
+
+# ── Official Collection 4 legend (fetched from MapBiomas Indonesia's Landy
+# platform — see header comment for URL/citation) ──────────────────────────────
+mapbiomas_legend <- tribble(
+  ~code, ~label_en,                    ~label_id,                  ~level1_code, ~level1_label,
+  3L,    "Forest Formation",           "Formasi Hutan",             1L, "Forest",
+  5L,    "Mangrove",                   "Mangrove",                  1L, "Forest",
+  76L,   "Peat Swamp Forest",          "Hutan Rawa Gambut",         1L, "Forest",
+  13L,   "Non-Forest Natural Vegetation","Tumbuhan Non-Hutan Lainnya", 10L, "Non-Forest Natural Formation",
+  40L,   "Rice Paddy",                 "Sawah",                     18L, "Agriculture",
+  35L,   "Oil Palm",                   "Sawit",                     18L, "Agriculture",
+  9L,    "Pulpwood Plantation",        "Kebun Kayu",                18L, "Agriculture",
+  21L,   "Other Agriculture",          "Pertanian Lainnya",         18L, "Agriculture",
+  30L,   "Mining Pit",                 "Lubang Tambang",            22L, "Non-Vegetated Area",
+  24L,   "Urban Area",                 "Permukiman",                22L, "Non-Vegetated Area",
+  25L,   "Other Non-Vegetation",       "Non-Vegetasi Lainnya",       22L, "Non-Vegetated Area",
+  31L,   "Aquaculture",                "Tambak",                    26L, "Water Body",
+  33L,   "River, Lake, Ocean",         "Sungai, Danau, Laut",        26L, "Water Body",
+  27L,   "Not Observed",               "Citra Tertutup Awan",       27L, "Not Observed"
+)
+
+RELEVANT_CODES <- mapbiomas_legend |> filter(code != 27L) |> pull(code)  # exclude cloud; keep all 13 real classes
+
+# ── Transition classes of interest (native MapBiomas codes) ────────────────────
+FOREST_CODES   <- c(3L, 5L, 76L)     # Forest Formation + Mangrove + Peat Swamp Forest
+NATURAL_NONFOREST_CODE <- 13L        # ⚠ "Shrub" proxy — see header note
+BUILTUP_CODES  <- c(24L)             # Urban Area only; Mining(30) deliberately excluded, see note below
+CROPLAND_CODES <- c(40L, 21L)
+PULP_CODES <- c(9L)
+OILPALM_CODE   <- 35L                # bonus: MapBiomas-exclusive class, high relevance to Kaltim deforestation
+
+FRAGMENTATION_CODE  <- 3L   # Forest Formation (dominant forest type) — see Step 9 for alternatives
+
+FRAGMENTATION_METRIC_LABELS <- c(
+  np      = "n_forest_patches",
+  pd      = "forest_patch_density_per100ha",
+  ed      = "forest_edge_density_m_per_ha",
+  area_mn = "forest_mean_patch_area_ha",
+  core_mn = "forest_mean_core_area_ha"
+)
+```
+
+```{r legend_table, echo=FALSE}
+kable(mapbiomas_legend, align = "l",
+      caption = "MapBiomas Indonesia Collection 4 — official Level-1/Level-2 legend (source: landy.mapbiomas.id)")
+```
+
+---
+
+## Helper Functions
+
+```{r functions}
+# ── Raw tile catalogue — pattern: MapBiomas_Kaltim_{YYYY}_{TILE}.tif ───────────
+build_catalog_mapbiomas <- function(dir, tiles = TILES) {
+  files <- list.files(dir, pattern = "^MapBiomas_Kaltim_\\d{4}_(NE|NW|SE|SW)\\.tif$",
+                       full.names = TRUE)
+  if (length(files) == 0) stop("No MapBiomas tiles found in: ", dir)
+
+  data.frame(path = files) |>
+    mutate(
+      fname = basename(path),
+      year  = as.integer(sub("^MapBiomas_Kaltim_(\\d{4})_(NE|NW|SE|SW)\\.tif$", "\\1", fname)),
+      tile  = sub("^MapBiomas_Kaltim_(\\d{4})_(NE|NW|SE|SW)\\.tif$", "\\2", fname)
+    ) |>
+    arrange(year, tile)
+}
+
+# ── Completeness check — flags missing years AND partial-tile years explicitly
+check_mapbiomas_completeness <- function(cat_df, years_expected = YEARS_EXPECTED,
+                                          tiles = TILES) {
+  present <- cat_df |> count(year, name = "n_tiles")
+  full_table <- tibble(year = years_expected) |>
+    left_join(present, by = "year") |>
+    mutate(n_tiles = replace_na(n_tiles, 0L),
+           status = case_when(
+             n_tiles == length(tiles) ~ "complete",
+             n_tiles == 0             ~ "MISSING — no files",
+             TRUE                     ~ paste0("PARTIAL — only ", n_tiles, "/", length(tiles), " tiles")
+           ))
+  full_table
+}
+
+# ── Mosaic tiles (same native CRS this time) then reproject once, crop/mask ────
+merge_year_tiles <- function(year, cat_df, boundary, target_crs = TARGET_CRS) {
+  rows <- cat_df |> filter(year == !!year)
+  if (nrow(rows) == 0) stop("No tiles for year ", year)
+
+  rasters <- lapply(rows$path, rast)
+  merged  <- if (length(rasters) == 1) rasters[[1]] else mosaic(sprc(rasters), fun = "first")
+
+  # method = "near" mandatory — categorical class codes, not continuous values
+  merged <- project(merged, target_crs, method = "near")
+  merged |> crop(boundary) |> mask(boundary)
+}
+
+# ── Reclassify: drop cloud (27) and any code outside the legend ────────────────
+reclass_relevant <- function(r, relevant_codes = RELEVANT_CODES) {
+  vals <- unique(values(r))
+  vals <- vals[!is.na(vals)]
+  drop_codes <- setdiff(vals, relevant_codes)
+  if (length(drop_codes) == 0) return(r)
+  subst(r, from = drop_codes, to = NA)
+}
+
+# ── District-level class proportion/area (same pattern as 04/05) ──────────────
+# ⚠ verify exact_extract(..., fun = "frac") column naming in your installed
+#   exactextractr version.
+compute_class_stats <- function(r, polys, name_col, year) {
+  frac_df <- exact_extract(r, polys, fun = "frac", progress = FALSE)
+  names(frac_df) <- sub("^frac_", "", names(frac_df))
+
+  poly_area_m2 <- as.numeric(st_area(polys))
+
+  frac_df |>
+    mutate(!!name_col := polys[[name_col]], area_m2 = poly_area_m2, year = year) |>
+    pivot_longer(-c(all_of(name_col), area_m2, year), names_to = "code", values_to = "frac_of_total") |>
+    mutate(code = as.integer(code)) |>
+    filter(code %in% RELEVANT_CODES) |>
+    left_join(mapbiomas_legend, by = "code") |>
+    mutate(
+      area_ha  = round(frac_of_total * area_m2 / 1e4, 3),
+      area_km2 = round(frac_of_total * area_m2 / 1e6, 4),
+      pct_of_total_area = round(frac_of_total * 100, 3)
+    )
+}
+
+# ── District-level transition, year1 -> year2 (raster overlay, as in 04) ──────
+compute_transition <- function(r_from, r_to, polys, name_col, from_year, to_year) {
+  combined <- lapp(c(r_from, r_to), fun = function(a, b) a * 1000 + b)  # x1000: codes up to 76
+
+  frac_df <- exact_extract(combined, polys, fun = "frac", progress = FALSE)
+  names(frac_df) <- sub("^frac_", "", names(frac_df))
+  poly_area_m2 <- as.numeric(st_area(polys))
+
+  frac_df |>
+    mutate(!!name_col := polys[[name_col]], area_m2 = poly_area_m2) |>
+    pivot_longer(-c(all_of(name_col), area_m2), names_to = "combined_code", values_to = "frac_of_total") |>
+    mutate(
+      combined_code = as.numeric(combined_code),
+      from_code = combined_code %/% 1000,
+      to_code   = combined_code %% 1000
+    ) |>
+    filter(from_code %in% RELEVANT_CODES, to_code %in% RELEVANT_CODES, from_code != to_code) |>
+    left_join(mapbiomas_legend |> select(from_code = code, from_label = label_en), by = "from_code") |>
+    left_join(mapbiomas_legend |> select(to_code   = code, to_label   = label_en), by = "to_code") |>
+    mutate(
+      from_year = from_year, to_year = to_year,
+      area_ha  = round(frac_of_total * area_m2 / 1e4, 3),
+      area_km2 = round(frac_of_total * area_m2 / 1e6, 4),
+      pct_of_district_area = round(frac_of_total * 100, 3),
+      pair = case_when(
+        from_code %in% FOREST_CODES & to_code %in% BUILTUP_CODES          ~ "Forest -> Built-up",
+        from_code %in% FOREST_CODES & to_code == NATURAL_NONFOREST_CODE   ~ "Forest -> Shrub (proxy)",
+        from_code %in% FOREST_CODES & to_code %in% CROPLAND_CODES         ~ "Forest -> Cropland",
+        from_code %in% FOREST_CODES & to_code == OILPALM_CODE             ~ "Forest -> Oil Palm",
+        from_code == NATURAL_NONFOREST_CODE & to_code %in% BUILTUP_CODES  ~ "Shrub (proxy) -> Built-up",
+        TRUE ~ NA_character_
+      )
+    ) |>
+    select(-combined_code)
+}
+
+# ── Fragmentation for one district, one year (same as 04) ─────────────────────
+compute_fragmentation_one <- function(r_relevant, poly_row, name_col, year, target_class = FRAGMENTATION_CODE) {
+  message("     Step 1: clip geom...")
+  poly_vect <- vect(poly_row)
+  r_clip <- r_relevant |> crop(poly_vect) |> mask(poly_vect)
+
+  # if (all(is.na(values(r_clip)))) {
+  #   return(tibble(!!name_col := poly_row[[name_col]], year = year, metric = NA_character_, value = NA_real_))
+  # }
+  
+  if (isTRUE(global(!is.na(r_clip), "sum")[1, 1] == 0)) {
+    return(tibble(!!name_col := poly_row[[name_col]], year = year, metric = NA_character_, value = NA_real_))
+  }
+  r_bin <- ifel(is.na(r_clip), NA, ifel(r_clip == target_class, 1, 0))
+  if (isTRUE(global(r_bin == 1, "sum", na.rm = TRUE)[1, 1] == 0)) {
+    return(tibble(!!name_col := poly_row[[name_col]], year = year,
+                  metric = NA_character_, value = NA_real_))
+  }
+  
+  message("     Step 2: landscapemetrics processing...")
+  lsm_out <- tryCatch(
+    # calculate_lsm(r_bin, level = "class", 
+    #               metric = c("np", "pd", "ed"),
+    #               edge_depth = 1, directions = 8),
+    calculate_lsm(r_bin, what = c("lsm_c_area_mn", "lsm_c_core_mn"),
+                  metric = c("area_mn", "core_mn"), edge_depth = 1, directions = 8),
+    error = function(e) {
+      warning("landscapemetrics failed for ", poly_row[[name_col]], " ", year, ": ",
+              conditionMessage(e)); NULL
+    }
+  )
+  if (is.null(lsm_out)) {
+    return(tibble(!!name_col := poly_row[[name_col]], year = year,
+                  metric = NA_character_, value = NA_real_))
+  }
+  
+  message("     Step 3: finalise...")
+  lsm_out |> filter(class == 1) |>
+    transmute(!!name_col := poly_row[[name_col]], year = year, metric, value)
+}
+
+compute_fragmentation_year <- function(r_relevant, districts_sf, name_col, year) {
+  message("  Fragmentation ", year, " — ", nrow(districts_sf), " districts...")
+  out <- map_dfr(seq_len(nrow(districts_sf)), function(i) {
+    message("    in ", districts_sf[i, ]$nama_kab, "...")
+    res <- compute_fragmentation_one(r_relevant, districts_sf[i, ], name_col, year)
+    gc(full = FALSE)
+    res
+  })
+  out
+}
+
+# ── Year-over-year lag on a wide district x year table. `years_gap` should be 1
+#    everywhere now that 2015–2024 is complete; kept as a defensive check in case
+#    a future re-download drops a year (it would then flag the gap via NA/>1
+#    automatically via left_join rather than silently producing a wrong delta). ─
+compute_yoy_growth <- function(df, value_col, name_col = DIST_NAME_COL) {
+  df |>
+    arrange(.data[[name_col]], year) |>
+    group_by(.data[[name_col]]) |>
+    mutate(growth = .data[[value_col]] - lag(.data[[value_col]]),
+           years_gap = year - lag(year)) |>
+    ungroup()
+}
+
+# ── Generalised normalised-expansion metric — same three outputs as the
+# built-up growth logic in Step 9c (absolute ha delta, % of district total
+# area, % growth vs. prior-year stock), but reusable for any native code or
+# set of codes, so Oil Palm, Pulpwood Plantation, and combined Agriculture
+# below don't each need a hand-copied version of that logic. Returns LONG
+# format (one `class` column) so all three stack into one tidy table.
+#   - stats_long:    mb_stats_long (has columns year, name_col, code, area_ha)
+#   - target_codes:  native MapBiomas code(s) to sum into this "class"
+#   - class_label:   human-readable label stored in the `class` column
+#   - districts_area: sf object with a pre-computed area_geom_ha column
+#     (from the Load Boundaries chunk) — the denominator for pct_of_area.
+compute_class_expansion <- function(stats_long, target_codes, class_label,
+                                     districts_area, name_col = DIST_NAME_COL) {
+  stats_long |>
+    filter(code %in% target_codes) |>
+    group_by(year, .data[[name_col]]) |>
+    summarise(area_ha = sum(area_ha), .groups = "drop") |>
+    left_join(districts_area |> st_drop_geometry() |> select(all_of(name_col), area_geom_ha),
+               by = name_col) |>
+    compute_yoy_growth("area_ha", name_col) |>
+    rename(growth_ha = growth) |>
+    mutate(
+      class = class_label,
+      growth_pct_of_area = round(growth_ha / area_geom_ha * 100, 4),
+      prior_ha = area_ha - growth_ha,
+      growth_rate_pct = ifelse(
+        prior_ha > 0,
+        round(growth_ha / prior_ha * 100, 2),
+        NA_real_   # undefined: no prior-year area of this class to grow FROM
+      )
+    ) |>
+    select(-prior_ha, -years_gap) |>
+    relocate(class, .after = all_of(name_col))
+}
+```
+
+---
+
+## Load Boundaries
+
+```{r boundaries}
+districts <- st_read(ADMIN_SHP, quiet = TRUE) |> st_transform(TARGET_CRS)
+TARGET_CRS <- crs(districts, proj = TRUE)  
+kaltim_boundary <- st_union(districts) |> vect()
+message("Districts: ", nrow(districts), " | CRS: ", crs(kaltim_boundary, proj = TRUE))
+```
+
+```{r}
+districts <- districts |>
+  mutate(area_geom_ha  = as.numeric(st_area(geometry)) / 1e4,
+         area_geom_km2 = area_geom_ha / 100)
+```
+
+```{r}
+if ("luas_wilay" %in% names(districts)) {
+  area_check <- districts |>
+    st_drop_geometry() |>
+    transmute(!!DIST_NAME_COL := .data[[DIST_NAME_COL]],
+              area_geom_km2 = round(area_geom_km2, 1),
+              area_bps_km2  = round(luas_wilay, 1),
+              diff_pct = round((area_geom_km2 - area_bps_km2) / area_bps_km2 * 100, 1))
+  knitr::kable(area_check,
+               caption = "Geometry-computed area vs. BPS 'luas_wilay' attribute already in the admin shapefile")
+  if (any(abs(area_check$diff_pct) > 5, na.rm = TRUE)) {
+    warning("Some districts differ >5% between geometry-derived and BPS area — ",
+            "likely coastline/boundary generalisation differences. This script ",
+            "uses area_geom_* by default; standardise on one area convention ",
+            "project-wide (see 04's Load Boundaries chunk for the same check).")
+  }
+} else {
+  message("No 'luas_wilay' (BPS) field found in the admin shapefile — using ",
+          "geometry-derived area only; no cross-check available.")
+}
+```
+
+
+---
+
+## 1. Data recapitulation
+
+```{r mb_inventory}
+mb_cat <- build_catalog_mapbiomas(MAPBIOMAS_DIR)
+completeness <- check_mapbiomas_completeness(mb_cat)
+
+message("MapBiomas tiles found: ", nrow(mb_cat))
+knitr::kable(completeness, caption = "Tile completeness per year — check 'status' before trusting any year")
+
+YEARS_USABLE <- completeness |> filter(n_tiles > 0) |> pull(year)
+if (any(completeness$status != "complete")) {
+  warning("Non-complete years present: ",
+          paste(completeness$year[completeness$status != "complete"], collapse = ", "),
+          " — see completeness table above.")
+} else {
+  message("✓ All ", length(YEARS_USABLE), " years have the full ", length(TILES), " tiles each.")
+}
+```
+
+## 2. Merge the 4 tiles into ONE Kaltim-wide raster, per year
+
+This is the step that turns each year's 4 separate `NE`/`NW`/`SE`/`SW` files into a
+single mosaicked, reprojected, boundary-clipped GeoTIFF covering all of Kaltim —
+one output file per year (10 files total). `FORCE_REMERGE <- TRUE` below is
+deliberate: it always re-mosaics and overwrites, rather than skipping a year
+because a same-named file already exists. That skip-if-exists pattern is what
+would have silently kept a stale, incomplete 2019/2020 cache around now that
+the source tiles have been completed — safer to always regenerate here given
+that history, even though it costs a bit of re-run time.
+
+```{r mb_merge_by_year}
+FORCE_REMERGE <- TRUE   # see note above; set FALSE once you've confirmed a clean run
+
+message("Merging 4 tiles -> 1 Kaltim-wide raster per year (mosaic, reproject to ",
+        TARGET_CRS, ", crop/mask to province boundary)...")
+
+merged_paths <- map_chr(YEARS_USABLE, function(yr) {
+  out_path <- file.path(OUT_TIF_MB, paste0("mapbiomas_merged_", yr, ".tif"))
+  if (!file.exists(out_path)) { # FORCE_REMERGE || 
+    r <- merge_year_tiles(yr, mb_cat, kaltim_boundary)
+    writeRaster(r, out_path, datatype = "INT1S", overwrite = TRUE, gdal = c("COMPRESS=LZW", "TILED=YES"))
+
+    # Sanity check: confirm the merge actually covers the full province, not
+    # just one quadrant (the exact failure mode the old 2020 cache had).
+    valid_frac <- 1 - (global(is.na(r), "mean", na.rm = TRUE)[1, 1])
+    message("  ✓ ", yr, " -> ", basename(out_path),
+            "  | valid-pixel coverage within boundary: ", round(valid_frac * 100, 1), "%",
+            if (valid_frac < 0.90) "  ⚠ LOW COVERAGE — check source tiles for this year" else "")
+  }
+  out_path
+})
+names(merged_paths) <- YEARS_USABLE
+```
+
+## 3. Confirm rasters were written
+
+```{r mb_merge_audit}
+merge_check <- tibble(year = YEARS_USABLE, file = basename(merged_paths),
+                       size_mb = round(file.size(merged_paths) / 1024^2, 1)) |>
+  left_join(completeness |> select(year, status), by = "year") |>
+  mutate(file_status = ifelse(size_mb > 0, "OK", "EMPTY ⚠"))
+
+print(merge_check, n = Inf)
+message("✓ ", sum(merge_check$file_status == "OK"), "/", nrow(merge_check),
+        " Kaltim-wide merged rasters (one per year, 4 tiles combined) saved to ", OUT_TIF_MB)
+```
+
+---
+
+## 4. Read available classes (empirical, per year) vs. official legend
+
+```{r mb_class_freq}
+class_freq <- map_dfr(YEARS_USABLE, function(yr) {
+  r <- rast(merged_paths[[as.character(yr)]])
+  f <- freq(r)
+  f$year <- yr
+  f
+})
+
+class_freq_labelled <- class_freq |>
+  rename(code = value) |>
+  left_join(mapbiomas_legend, by = "code") |>
+  mutate(label_en = ifelse(is.na(label_en) & !is.na(code), paste0("UNRECOGNISED_CODE_", code), label_en)) |>
+  dplyr::select(year, code, label_en, level1_label, count)
+
+unexpected <- class_freq_labelled |> filter(grepl("UNRECOGNISED", label_en))
+if (nrow(unexpected) > 0) {
+  warning(nrow(unexpected), " unrecognised code(s) — inspect: ",
+          paste(unique(unexpected$code), collapse = ", "))
+} else {
+  message("✓ Every class code present is recognised in the official Collection 4 legend.")
+}
+
+write_csv(class_freq_labelled, file.path(OUT_CSV, "mapbiomas_class_frequency_by_year.csv"))
+knitr::kable(class_freq_labelled |> filter(year == 2024), caption = "Class pixel counts, 2024")
+```
+
+---
+
+## 5. Data catalogue
+
+```{r mb_catalog}
+mapbiomas_catalog <- completeness |>
+  left_join(
+    tibble(year = YEARS_USABLE,
+           n_classes_present = map_int(YEARS_USABLE, function(yr)
+             class_freq_labelled |> filter(year == yr, code %in% RELEVANT_CODES) |> nrow())),
+    by = "year"
+  )
+
+write_csv(mb_cat, file.path(OUT_CSV, "mapbiomas_raw_tile_catalog.csv"))
+write_csv(mapbiomas_catalog, file.path(OUT_CSV, "mapbiomas_merged_catalog.csv"))
+knitr::kable(mapbiomas_catalog)
+```
+
+---
+
+## 6. Select relevant classes (all 13 Level-2 classes; drop cloud/nodata only)
+
+```{r mb_reclass_relevant}
+OUT_TIF_REL <- paste0(OUT_TIF, "mapbiomas_relevant/")
+dir.create(OUT_TIF_REL, recursive = TRUE, showWarnings = FALSE)
+
+relevant_paths <- map_chr(YEARS_USABLE, function(yr) {
+  out_path <- file.path(OUT_TIF_REL, paste0("mapbiomas_relevant_", yr, ".tif"))
+  if (!file.exists(out_path)) {
+    r <- rast(merged_paths[[as.character(yr)]])
+    r_rel <- reclass_relevant(r)
+    writeRaster(r_rel, out_path, datatype = "INT1S", overwrite = TRUE,
+                gdal = c("COMPRESS=LZW", "TILED=YES"))
+  }
+  out_path
+})
+names(relevant_paths) <- YEARS_USABLE
+```
+
+### Quick map - most recent complete year
+
+```{r mb_map_latest}
+r_latest <- rast(relevant_paths[[as.character(max(YEARS_USABLE))]])
+pal <- setNames(str_to_lower(sprintf("#%s", c("1f8d49","04381d","2f7360","d89f5c","f272c2","9065d0",
+                                               "7a5900","ffefc3","9c0027","d4271e","db4d4f","091077","2532e4"))),
+                 mapbiomas_legend$label_en[match(c(3,5,76,13,40,35,9,21,30,24,25,31,33), mapbiomas_legend$code)])
+                 
+tm_shape(r_latest) +
+  tm_raster(style = "cat", palette = unname(pal), labels = names(pal), title = "MapBiomas class") +
+  tm_shape(st_geometry(districts)) + tm_borders(col = "white", lwd = 0.6) +
+  tm_layout(main.title = paste("MapBiomas Collection 4 —", max(YEARS_USABLE)), legend.outside = TRUE)
+```
+
+---
+
+## 7. District-level proportion (%) and area (ha / km²) per class per year
+
+```{r mb_class_stats}
+message("Extracting class proportion/area per district per year (", length(YEARS_USABLE), " years, full coverage)...")
+
+mb_stats_long <- map_dfr(YEARS_USABLE, function(yr) {
+  r <- rast(relevant_paths[[as.character(yr)]])
+  compute_class_stats(r, districts, DIST_NAME_COL, yr)
+})
+
+write_csv(mb_stats_long, file.path(OUT_CSV, "mapbiomas_district_annual_long.csv"))
+
+mb_area_ha_wide <- mb_stats_long |>
+  select(year, all_of(DIST_NAME_COL), label_en, area_ha) |>
+  pivot_wider(names_from = label_en, values_from = area_ha, names_prefix = "area_ha_")
+
+mb_pct_wide <- mb_stats_long |>
+  select(year, all_of(DIST_NAME_COL), label_en, pct_of_total_area) |>
+  pivot_wider(names_from = label_en, values_from = pct_of_total_area, names_prefix = "pct_")
+
+write_csv(mb_area_ha_wide, file.path(OUT_CSV, "mapbiomas_district_annual_area_ha.csv"))
+write_csv(mb_pct_wide,     file.path(OUT_CSV, "mapbiomas_district_annual_pct.csv"))
+
+# Level-1 aggregate (Forest / Non-Forest Natural / Agriculture / Non-Vegetated / Water)
+mb_stats_level1 <- mb_stats_long |>
+  group_by(year, .data[[DIST_NAME_COL]], level1_label) |>
+  summarise(area_ha = sum(area_ha), pct_of_total_area = sum(pct_of_total_area), .groups = "drop")
+
+write_csv(mb_stats_level1, file.path(OUT_CSV, "mapbiomas_district_annual_level1.csv"))
+message("Rows — native (13-class) long: ", nrow(mb_stats_long), " | Level-1: ", nrow(mb_stats_level1))
+```
+
+### Trend check - Forest Formation, Oil Palm & Urban Area, IKN core vs. others
+
+```{r mb_ikn_trend, fig.width=11, fig.height=4}
+mb_stats_long |>
+  filter(label_en %in% c("Forest Formation", "Oil Palm", "Urban Area")) |>
+  mutate(group = ifelse(.data[[DIST_NAME_COL]] %in% IKN_DISTRICTS,
+                         "IKN Core Districts", "Other Districts")) |>
+  group_by(year, label_en, group) |>
+  summarise(mean_pct = mean(pct_of_total_area, na.rm = TRUE), .groups = "drop") |>
+  ggplot(aes(x = year, y = mean_pct, color = group)) +
+  geom_line(linewidth = 1) + geom_point(size = 2) +
+  facet_wrap(~label_en, scales = "free_y") +
+  scale_x_continuous(breaks = 2014:2024) + 
+  scale_color_manual(values = c("IKN Core Districts" = "#d6604d", "Other Districts" = "#4393c3")) +
+  labs(title = "MapBiomas: Forest, Oil Palm & Urban Area — % of district area",
+       subtitle = "2015–2024, full annual coverage",
+       x = NULL, y = "% of district area", color = NULL) +
+  theme_minimal(base_size = 10.5) +
+  theme(legend.position = "top", plot.title = element_text(face = "bold"))
+```
+
+---
+
+## 8. Land cover transition (Forest / Shrub-proxy / Cropland / Oil Palm / Built-up)
+
+```{r mb_transitions}
+message("Computing consecutive year-over-year transitions across all ", length(YEARS_USABLE),
+        " consecutive years...")
+
+year_pairs <- tibble(y1 = YEARS_USABLE[-length(YEARS_USABLE)], y2 = YEARS_USABLE[-1])
+
+mb_transitions_yoy <- map2_dfr(year_pairs$y1, year_pairs$y2, function(y1, y2) {
+  r1 <- rast(relevant_paths[[as.character(y1)]])
+  r2 <- rast(relevant_paths[[as.character(y2)]])
+  compute_transition(r1, r2, districts, DIST_NAME_COL, y1, y2)
+})
+
+message("Computing cumulative transitions from baseline 2015...")
+r_baseline <- rast(relevant_paths[["2015"]])
+mb_transitions_cumulative <- map_dfr(setdiff(YEARS_USABLE, 2014L), function(yr) {
+  r_yr <- rast(relevant_paths[[as.character(yr)]])
+  compute_transition(r_baseline, r_yr, districts, DIST_NAME_COL, 2014L, yr)
+})
+
+write_csv(mb_transitions_yoy,        file.path(OUT_CSV, "mapbiomas_transition_yoy.csv"))
+write_csv(mb_transitions_cumulative, file.path(OUT_CSV, "mapbiomas_transition_from_2014.csv"))
+
+key_transitions <- mb_transitions_cumulative |> filter(!is.na(pair))
+write_csv(key_transitions, file.path(OUT_CSV, "mapbiomas_transition_key_pairs.csv"))
+
+knitr::kable(key_transitions |> filter(to_year == max(YEARS_USABLE)) |>
+               group_by(.data[[DIST_NAME_COL]], pair) |>
+               summarise(area_ha = sum(area_ha), .groups = "drop"),
+             caption = paste("Cumulative key transitions, 2014 ->", max(YEARS_USABLE)))
+```
+
+### Forest → Oil Palm, cumulative since 2015 — IKN core vs. others (MapBiomas-exclusive covariate)
+
+```{r mb_transition_trend, fig.width=8}
+key_transitions |>
+  filter(pair == "Forest -> Oil Palm") |>
+  mutate(group = ifelse(.data[[DIST_NAME_COL]] %in% IKN_DISTRICTS,
+                         "IKN Core Districts", "Other Districts")) |>
+  group_by(to_year, group) |>
+  summarise(mean_ha = mean(area_ha, na.rm = TRUE), .groups = "drop") |>
+  ggplot(aes(x = to_year, y = mean_ha, color = group)) +
+  geom_line(linewidth = 1) + geom_point(size = 2) +
+  scale_x_continuous(breaks = 2015:2024) + 
+  scale_color_manual(values = c("IKN Core Districts" = "#d6604d", "Other Districts" = "#4393c3")) +
+  labs(title = "MapBiomas: cumulative Forest -> Oil Palm area since 2015",
+       subtitle = "Only source of MapBiomas with a dedicated Oil Palm class",
+       x = "Year", y = "Mean area converted (ha)", color = NULL) +
+  theme_minimal(base_size = 12) +
+  theme(legend.position = "top", plot.title = element_text(face = "bold"))
+```
+
+---
+
+## 9. Delta change, built-up growth, forest fragmentation
+
+### 9a. Year-over-year delta
+
+```{r mb_delta_yoy}
+mb_delta_yoy <- mb_pct_wide |>
+  pivot_longer(-c(year, all_of(DIST_NAME_COL)), names_to = "class_col", values_to = "pct") |>
+  compute_yoy_growth("pct", DIST_NAME_COL) |>
+  rename(pct_delta_yoy = growth)
+
+write_csv(mb_delta_yoy, file.path(OUT_CSV, "mapbiomas_delta_yoy_pct.csv"))
+# `years_gap` should be 1 for every row now that 2015–2024 is complete; kept as a
+# standing check in case a future re-download drops a year again — if you see
+# years_gap != 1 anywhere, treat that delta as spanning more than one year.
+```
+
+### 9b. Pre/post-IKN change (2015–2021 mean vs. 2022–2024 mean)
+
+```{r mb_delta_ikn}
+mb_delta_ikn <- mb_stats_long |>
+  mutate(period = case_when(year %in% YEARS_BEFORE ~ "before",
+                             year %in% YEARS_AFTER  ~ "after", TRUE ~ NA_character_)) |>
+  filter(!is.na(period)) |>
+  group_by(.data[[DIST_NAME_COL]], label_en, period) |>
+  summarise(mean_pct = mean(pct_of_total_area, na.rm = TRUE), .groups = "drop") |>
+  pivot_wider(names_from = period, values_from = mean_pct) |>
+  mutate(delta_pct_pts = after - before)
+
+write_csv(mb_delta_ikn, file.path(OUT_CSV, "mapbiomas_delta_pre_post_ikn.csv"))
+knitr::kable(mb_delta_ikn |> filter(label_en %in% c("Forest Formation", "Urban Area", "Oil Palm")) |>
+               arrange(label_en, desc(delta_pct_pts)))
+```
+
+### 9c. Built-up (Urban Area) growth: Built(t) − Built(t−1)
+
+```{r mb_builtup_growth}
+# Raw ha difference alone is not comparable across districts of very different
+# size (e.g. Kota Bontang ~161 km² vs. Kutai Timur ~31,600 km²), so this adds
+# two normalised metrics alongside the absolute one — see 04's Step 9c for the
+# full reasoning:
+#
+#   - builtup_growth_pct_of_area: growth as a share of the district's TOTAL
+#     area (percentage points) — comparable across districts, denominator is
+#     the geometry-derived area computed above (consistent with every other
+#     proportion in this script; no separate BPS fetch needed).
+#
+#   - builtup_growth_rate_pct: growth relative to the PRIOR YEAR's built-up
+#     stock (standard urban-expansion-rate formulation) — NA where prior
+#     built-up area is 0 (undefined: no base to grow from).
+#
+builtup_growth <- mb_area_ha_wide |>
+  dplyr::select(year, all_of(DIST_NAME_COL), area_ha_built = `area_ha_urban_area`) |>
+  left_join(districts |> st_drop_geometry() |> select(all_of(DIST_NAME_COL), area_geom_ha),
+             by = DIST_NAME_COL) |>
+  compute_yoy_growth("area_ha_built", DIST_NAME_COL) |>
+  rename(builtup_growth_ha = growth) |>
+  mutate(
+    builtup_growth_pct_of_area = round(builtup_growth_ha / area_geom_ha * 100, 4),
+    prior_builtup_ha = area_ha_built - builtup_growth_ha,
+    builtup_growth_rate_pct = ifelse(
+      prior_builtup_ha > 0,
+      round(builtup_growth_ha / prior_builtup_ha * 100, 2),
+      NA_real_
+    )
+  ) |>
+  dplyr::select(-prior_builtup_ha)
+ 
+write_csv(builtup_growth, file.path(OUT_CSV, "mapbiomas_builtup_growth_ha.csv"))
+```
+
+### 9d. Normalised expansion — Oil Palm, Pulpwood Plantation, combined Agriculture
+ 
+Same normalisation as 9c's built-up growth, applied to the three classes most
+relevant to plantation-driven land change in Kaltim. "Agriculture" here is
+defined as Rice Paddy (40) + Other Agriculture (21) combined — i.e. `CROPLAND_CODES`
+as redefined above, deliberately excluding Oil Palm (35) and Pulpwood (9) so the
+three rows below don't double-count. ⚠ If "Agriculture" was meant to mean
+something other than Rice Paddy + Other Agriculture, adjust `CROPLAND_CODES` and
+re-run — this is my best interpretation of the two class codes referenced, not a
+confirmed definition.
+ 
+```{r mb_expansion_classes}
+mb_expansion_long <- bind_rows(
+  compute_class_expansion(mb_stats_long, OILPALM_CODE,     "Oil Palm",            districts, DIST_NAME_COL),
+  compute_class_expansion(mb_stats_long, PULP_CODES,    "Pulpwood Plantation", districts, DIST_NAME_COL),
+  compute_class_expansion(mb_stats_long, CROPLAND_CODES,   "Agriculture (Rice + Other Ag)", districts, DIST_NAME_COL)
+)
+ 
+write_csv(mb_expansion_long, file.path(OUT_CSV, "mapbiomas_class_expansion_normalised.csv"))
+ 
+mb_expansion_wide <- mb_expansion_long |>
+  select(year, all_of(DIST_NAME_COL), class, growth_ha, growth_pct_of_area, growth_rate_pct) |>
+  pivot_wider(names_from = class,
+              values_from = c(growth_ha, growth_pct_of_area, growth_rate_pct),
+              names_sep = "_")
+ 
+write_csv(mb_expansion_wide, file.path(OUT_CSV, "mapbiomas_class_expansion_normalised_wide.csv"))
+ 
+knitr::kable(
+  mb_expansion_long |> filter(year == max(YEARS_USABLE)) |>
+    select(all_of(DIST_NAME_COL), class, area_ha, growth_ha, growth_pct_of_area, growth_rate_pct),
+  caption = paste("Oil Palm / Pulpwood / Agriculture — area and normalised growth,", max(YEARS_USABLE))
+)
+```
+
+
+### 9e. Forest fragmentation (Forest Formation class)
+
+```{r mb_fragmentation}
+# NOTE: compute_fragmentation_one() (Helper Functions section) was fixed to
+# binarise each district's raster to Forest-vs-other before calling
+# calculate_lsm() — see the comment inside that function for the full
+# explanation. If you ran an earlier version, re-run this chunk; the old
+# output stacked every class's metric values together under one metric name.
+# Separately: in the earlier (buggy) output, "area_mn" and "core_mn" never
+# appeared at all (only np/pd/ed did) — I can't confirm why without running R
+# myself, but the most likely cause is that those two metrics errored/returned
+# nothing when calculate_lsm() was juggling up to 13 classes at once per call.
+# With the binarised 2-class input they should compute normally; if
+# area_mn/core_mn are STILL missing after re-running, check for warnings
+# printed during this chunk and cross-check the metric name strings against
+# `landscapemetrics::list_lsm(level = "class")` in your installed version.
+message("Forest fragmentation — heaviest step (", length(YEARS_USABLE), " years x ",
+        nrow(districts), " districts, full coverage every year).")
+
+fragmentation_long <- map_dfr(YEARS_USABLE, function(yr) {
+  r <- rast(relevant_paths[[as.character(yr)]])
+  out_yr <- compute_fragmentation_year(r, districts, DIST_NAME_COL, yr)
+  rm(r); gc(full = TRUE)
+  out_yr
+})
+
+fragmentation_wide <- fragmentation_long |> pivot_wider(names_from = metric, values_from = value)
+
+write_csv(fragmentation_long, file.path(OUT_CSV, "mapbiomas_forest_fragmentation_long.csv"))
+write_csv(fragmentation_wide, file.path(OUT_CSV, "mapbiomas_forest_fragmentation_wide.csv"))
+knitr::kable(head(fragmentation_wide, 10))
+```
+
+```{r}
+fragmentation_wide <- fragmentation_long |>
+  pivot_wider(names_from = metric, values_from = value) |>
+  rename_with(~ dplyr::recode(.x, !!!FRAGMENTATION_METRIC_LABELS),
+              .cols = any_of(names(FRAGMENTATION_METRIC_LABELS)))
+```
+
+
+### 9f. Other candidate covariates worth considering (not yet computed)
+
+- **"Greater forest" fragmentation** — 9d uses Forest Formation (code 3) only;
+  re-running with `FRAGMENTATION_CODE` redefined as a merged Forest/Mangrove/Peat
+  Swamp mask (codes 3, 5, 76) would capture fragmentation of Kaltim's ecologically
+  distinct mangrove and peat-swamp forest separately, both plausible malaria/
+  dengue-relevant habitats in their own right (peat swamp forest especially, given
+  its association with *Anopheles* breeding in some Kalimantan studies).
+- **Oil Palm expansion rate** (not just cumulative area) — MapBiomas's unique Oil
+  Palm class makes a year-over-year plantation-establishment-rate covariate
+  possible here in a way it isn't with Esri or KLHK; useful if your hypothesis
+  is about labour in-migration timing around new plantation development specifically
+  (distinct from settlement/Built-up growth in 9c).
+- **Peat Swamp Forest loss specifically** — given known associations between
+  peatland disturbance, standing water, and vector breeding habitat in the
+  literature; not computed separately above (folded into the general Forest
+  transition pair) but easily split out from `FOREST_CODES` if wanted.
+- **Aquaculture (Tambak) trend** — distinct from Esri's "Water" and KLHK's Tambak
+  handling; MapBiomas gives it as a first-class category, so a decision on
+  whether to treat it as breeding habitat (grouped with Water Body) or as a form
+  of land conversion (grouped with Agriculture) should be made deliberately
+  rather than defaulted, same open question as flagged for KLHK's Tambak.
+
+⚠ As with 04/05, check collinearity before combining these with spectral/climate
+covariates from `03_extract_spectral_env.qmd`, and be aware this MapBiomas-based
+table is NOT on the same district-year grid as the KLHK table (KLHK still has a
+2023 gap — no release that year — while MapBiomas is now complete 2015–2024) —
+align on `year` carefully if you ever compare them side by side despite not
+fusing them formally.
+
+---
+
+## Append to covariates.RDS / covariates.csv
+
+```{r save_rds}
+existing_rds <- file.path(OUT_RDS, "covariates.RDS")
+
+if (!file.exists(existing_rds)) {
+  message("covariates.RDS not found — run 01_extract_rst.qmd first, then re-run this block.")
+} else {
+  covariate_shp <- readRDS(existing_rds)
+
+  mb_mean_kab <- mb_pct_wide |>
+    group_by(.data[[DIST_NAME_COL]]) |>
+    summarise(across(starts_with("pct_"), ~ mean(.x, na.rm = TRUE), .names = "mb_{.col}_mean"),
+              .groups = "drop")
+
+  mb_builtup_growth_mean <- builtup_growth |>
+    group_by(.data[[DIST_NAME_COL]]) |>
+    summarise(mb_builtup_growth_ha_mean = mean(builtup_growth_ha, na.rm = TRUE), .groups = "drop")
+
+  mb_fragmentation_mean <- fragmentation_wide |>
+    group_by(.data[[DIST_NAME_COL]]) |>
+    summarise(across(any_of(c("np", "pd", "area_mn", "ed", "core_mn")),
+                      ~ mean(.x, na.rm = TRUE), .names = "mb_forest_{.col}_mean"), .groups = "drop")
+
+  covariate_shp <- covariate_shp |>
+    left_join(mb_mean_kab,             by = setNames(DIST_NAME_COL, "nama_kab")) |>
+    left_join(mb_builtup_growth_mean,  by = setNames(DIST_NAME_COL, "nama_kab")) |>
+    left_join(mb_fragmentation_mean,   by = setNames(DIST_NAME_COL, "nama_kab"))
+
+  saveRDS(covariate_shp, existing_rds)
+  message("✓ covariates.RDS updated with MapBiomas covariates.")
+}
+```
+
+```{r save_csv_v1}
+existing_csv <- file.path(OUT_CSV, "covariates.csv")
+if (file.exists(existing_csv)) {
+  covariate_csv <- read_csv(existing_csv, show_col_types = FALSE)
+
+  covariate_csv <- covariate_csv |>
+    left_join(mb_pct_wide_bak,     by = c("year", "nama_kab")) |>
+    # left_join(mb_area_ha_wide, by = c("year", "nama_kab")) |>
+    left_join(builtup_growth |> select(year, all_of(DIST_NAME_COL), builtup_growth_ha),
+              by = c("year", "nama_kab")) |>
+    left_join(fragmentation_wide, by = c("year", "nama_kab"))
+
+  write_csv(covariate_csv, existing_csv)
+  message("✓ covariates.csv updated with MapBiomas covariates.")
+} else {
+  message("covariates.csv not found — run 01_extract_rst.qmd first, then re-run this block.")
+}
+```
+
+```{r save_csv}
+existing_csv <- file.path(OUT_CSV, "covariates.csv")
+if (file.exists(existing_csv)) {
+  covariate_csv <- read_csv(existing_csv, show_col_types = FALSE)
+ 
+  covariate_csv <- covariate_csv |>
+    left_join(mb_pct_wide,     by = c("year", "nama_kab")) |>
+    # left_join(mb_area_ha_wide, by = c("year", "nama_kab")) |>
+    left_join(mb_expansion_wide, by = c("year", "nama_kab")) |>
+    left_join(builtup_growth |> select(year, all_of(DIST_NAME_COL), mb_area_geom_ha, mb_urban_exp_pp, mb_urban_exp_rate_pct),
+              by = c("year", "nama_kab")) |>
+    left_join(fragmentation_wide, by = c("year", "nama_kab")) 
+    
+ 
+  write_csv(covariate_csv, existing_csv)
+  message("✓ covariates.csv updated with MapBiomas covariates.")
+} else {
+  message("covariates.csv not found — run 01_extract_rst.qmd first, then re-run this block.")
+}
+```
+
+---

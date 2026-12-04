@@ -1,0 +1,78 @@
+# Likelihood Distribution
+
+This chapter determines the optimal probability distribution (*likelihood*) for incidence modeling (**intercept-only + `offset(log(population))`**, without random effects or covariates) for both **Malaria** and **Dengue**. Six candidate count likelihoods are evaluated in R-INLA:
+
+1. `poisson` — Standard Poisson ($\text{Var}(Y) = \mu$)
+2. `nbinomial` — Negative Binomial Type 2 ($\text{Var}(Y) = \mu + \mu^2 / \theta$)
+3. `zeroinflatedpoisson0` — Hurdle Poisson (Type 0)
+4. `zeroinflatedpoisson1` — Zero-Inflated Poisson (Type 1)
+5. `zeroinflatednbinomial0` — Hurdle Negative Binomial (Type 0)
+6. `zeroinflatednbinomial1` — Zero-Inflated Negative Binomial (Type 1)
+
+Model comparison relies on **DIC**, **WAIC**, **LMS** ($-\overline{\log \text{CPO}}$), CPO failure percentage, and **PIT (*Probability Integral Transform*)** calibration diagnostics (PIT histograms and Kolmogorov–Smirnov tests against $\text{Uniform}(0,1)$).
+
+```{r setup-ch2}
+source("R/00_setup_and_prep.R")
+source("R/02_inla_gof_helpers.R")
+
+master <- readRDS("outputs/data/master_panel.rds")
+
+if (file.exists("outputs/data/step02_likelihood.rds")) {
+  step02_lik <- readRDS("outputs/data/step02_likelihood.rds")
+} else {
+  step02_lik <- list(
+    malaria = compare_likelihoods(master$df, "malaria_cases", offset_col = "population", nthreads = 4),
+    dengue  = compare_likelihoods(master$df, "dengue_cases",  offset_col = "population", nthreads = 4)
+  )
+  save_step_artifact(step02_lik, "step02_likelihood")
+}
+```
+
+## Comparison of Goodness-of-fit (DIC, WAIC, CPO/LMS, PIT)
+
+### Malaria
+
+`malaria_cases ~ 1 + offset(log(population))`
+
+```{r tbl-lik-mal}
+fmt_tbl(
+  step02_lik$malaria$gof,
+  caption = "Comparison of Candidate Count Likelihoods for Malaria (Ranked by Lowest WAIC)",
+  digits = 3
+)
+```
+
+### Dengue
+
+`dengue_cases ~ 1 + offset(log(population))`
+
+```{r tbl-lik-den}
+fmt_tbl(
+  step02_lik$dengue$gof,
+  caption = "Comparison of Candidate Count Likelihoods for Dengue (Ranked by Lowest WAIC)",
+  digits = 3
+)
+```
+
+## PIT (*Probability Integral Transform*) Calibration Diagnostics 
+
+A well-calibrated predictive distribution yields an approximately flat PIT histogram aligned with the dashed red uniform reference line (density = 1.0). A **U-shaped** histogram indicates *underdispersion* (prediction intervals too narrow, typical of Poisson under overdispersion), whereas a **dome-shaped** histogram reflects *overdispersion*.
+
+::: {.panel-tabset}
+
+### PIT Histogram — Malaria
+```{r fig-pit-mal, fig.height=6}
+plot_pit_diagnostics(step02_lik$malaria, label = "Malaria")
+```
+
+### PIT Histogram — Dengue
+```{r fig-pit-den, fig.height=6}
+plot_pit_diagnostics(step02_lik$dengue, label = "Dengue")
+```
+
+:::
+
+## Final Selected Likelihoods 
+
+- **Malaria:** The selected likelihood is **`r step02_lik$malaria$best_family`** (WAIC = `r round(step02_lik$malaria$gof$waic[1], 1)`, DIC = `r round(step02_lik$malaria$gof$dic[1], 1)`, LMS = `r round(step02_lik$malaria$gof$lms[1], 3)`). Compared with Poisson ($\Delta\text{WAIC} > 25,000$), a Hurdle/Negative Binomial family is essential to capture severe overdispersion and the 14.8% zero-case observations.
+- **Dengue:** The selected likelihood is **`r step02_lik$dengue$best_family`** (WAIC = `r round(step02_lik$dengue$gof$waic[1], 1)`, DIC = `r round(step02_lik$dengue$gof$dic[1], 1)`, LMS = `r round(step02_lik$dengue$gof$lms[1], 3)`, PIT KS $p =$ `r signif(step02_lik$dengue$gof$pit_ks_p[1], 3)`). `nbinomial` yields near-uniform PIT calibration and is more parsimonious than zero-inflated alternatives.

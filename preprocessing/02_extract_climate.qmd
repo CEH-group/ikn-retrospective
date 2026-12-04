@@ -1,0 +1,771 @@
+---
+title: "2. Climate: CHIRPS & TerraClimate"
+subtitle: "Monthly precipitation · 9 TerraClimate variables"
+---
+
+## Load libraries
+
+```{r libraries, warning=FALSE}
+library(terra)
+library(tmap)
+library(ggplot2)
+library(exactextractr)
+library(sf)
+library(dplyr)
+library(tidyr)
+library(readr)
+library(scales)
+```
+
+## Configuration
+
+Verify your actual filenames match this pattern.
+
+File naming assumed: TerraClimate\_{var}\_{year}.nc (e.g., TerraClimate_pdsi_2015.nc)
+
+TerraClimate expected units (for range validation below):
+
+- `PDSI` : dimensionless (typically –10 to +10; –4 = severe drought)
+- `soil` : mm (monthly accumulated soil moisture)
+- `aet` : mm (actual evapotranspiration)
+- `pet` : mm (potential evapotranspiration)
+- `vpd` : kPa (vapor pressure deficit, monthly mean)
+- `def` : mm (climatic water deficit = PET – AET)
+
+`terra::rast()` applies scale_factor/add_offset from NetCDF attributes automatically.
+
+Run `check_nc_range()` after reading to confirm values fall in expected ranges.
+
+```{r config}
+WORKDIR <- getwd()
+
+# ──Input directories ─────────────────────────────────────────────────────────
+CHIRPS_DIR <- paste0(WORKDIR, "/data/base/rst/chirps/")
+TC_DIR     <- paste0(WORKDIR, "/data/base/rst/nc/")
+
+# ── Output directories ────────────────────────────────────────────────────────
+OUT_RST    <- paste0(WORKDIR, "/data/output/rst/")
+OUT_CSV    <- paste0(WORKDIR, "/data/output/csv/")
+OUT_RDS    <- paste0(WORKDIR, "/data/output/rds/")
+OUT_TIF    <- paste0(WORKDIR, "/data/output/tif/")
+
+# ── Shapefiles ────────────────────────────────────────────────────────────────
+DISTRICT_SHP    <- paste0(WORKDIR, "/data/base/kaltim_kabkot_kemendagri_2024.shp")
+SUBDISTRICT_SHP <- paste0(WORKDIR, "/data/base/Kaltim_Kec_Kemendagri_2024.shp")
+
+# ── Column names ──────────────────────────────────────────────────────────────
+DIST_NAME_COL    <- "nama_kab"   
+SUBDIST_NAME_COL <- "nama_kec"   
+
+# ── Period ────────────────────────────────────────────────────────────────────
+YEAR_START <- 2015
+YEAR_END   <- 2025
+
+YEARS_BEFORE   <- 2015:2021
+SNAPSHOT_YEAR  <- 2023
+YEARS_AFTER    <- 2022:2024
+REF_RES_DEG    <- 0.01        # ~1.1 km 
+REF_CRS        <- "EPSG:4326"
+
+IKN_DISTRICTS  <- c("Penajam Paser Utara", "Kutai Kartanegara")
+
+# ── TerraClimate variables to process ────────────────────────────────────────
+
+TC_VARS <- c("PDSI", "soil", "aet", "pet", "vpd", "def", "srad", "tmin", "tmax")
+```
+
+## Helper Functions
+
+```{r functions}
+# ── Shared helpers → R/fn_preprocess.R ──────────────────────────────────────
+# mosaic_tiles(), crop_mask(), extract_stats(), make_ref_raster(),
+# check_tiles(), save_as_tif(), compute_change()
+fn_pp <- c("R/fn_preprocess.R", "../R/fn_preprocess.R",
+           "inla_pipeline/R/fn_preprocess.R")
+source(fn_pp[file.exists(fn_pp)][1])
+
+# ── Validate range ──────────────────────────────────────────────────────────
+# Print min/max of the first layer — use to confirm scale factors were applied
+# ─────────────────────────────────────────────────────────────────────────────
+check_nc_range <- function(r, var_name) {
+  rng <- global(r[[1]], c("min", "max"), na.rm = TRUE)
+  message(sprintf("  [%s] layer-1 range: %.4f to %.4f  (check against expected units)",
+                  var_name, rng[1, 1], rng[1, 2]))
+}
+
+# ── Annual mean per dist ─────────────────────────────────────────────────────
+# Calculate the annual mean of a variable for each district in a given year
+# ─────────────────────────────────────────────────────────────────────────────
+annual_mean_district <- function(df, var, year_sel,
+                                  name_col = "nama_kab") {
+  df |>
+    filter(year == year_sel) |>
+    group_by(.data[[name_col]]) |>
+    summarise(!!var := mean(.data[[var]], na.rm = TRUE), .groups = "drop")
+}
+
+# ── Pipeline extraction ──────────────────────────────────────────────────────
+# Full extraction pipeline for ONE TerraClimate variable
+#
+# var_name    : e.g., "pdsi"
+# nc_dir      : folder containing TerraClimate_{var}_{year}.nc files
+# districts   : sf object (already CRS-aligned)
+# subdistricts: sf object (already CRS-aligned)
+# boundary    : SpatVector for crop/mask (Kaltim province)
+# year_start, year_end : integer range
+#
+# Returns list($district, $subdistrict) in long format:
+#   year | month | [name col] | {var_name}
+# ─────────────────────────────────────────────────────────────────────────────
+extract_terraclimate_var <- function(var_name,
+                                     nc_dir,
+                                     districts,
+                                     subdistricts,
+                                     boundary,
+                                     dist_col    = DIST_NAME_COL,
+                                     subdist_col = SUBDIST_NAME_COL,
+                                     year_start  = YEAR_START,
+                                     year_end    = YEAR_END) {
+
+  # ── Find and filter files ────────────────────────────────────────────────
+  nc_pattern <- paste0("TerraClimate_", var_name, "_\\d{4}\\.nc$")
+  nc_files   <- list.files(nc_dir, pattern = nc_pattern, full.names = TRUE)
+
+  if (length(nc_files) == 0) {
+    stop("[", var_name, "] No .nc files found in: ", nc_dir,
+         "\n  Expected pattern: TerraClimate_", var_name, "_YYYY.nc")
+  }
+
+  years_in_files <- as.integer(
+    sub(paste0(".*", var_name, "_(\\d{4})\\.nc$"), "\\1", basename(nc_files))
+  )
+  keep       <- years_in_files >= year_start & years_in_files <= year_end
+  nc_files   <- nc_files[keep]
+  years_use  <- years_in_files[keep]
+
+  if (length(nc_files) == 0) {
+    stop("[", var_name, "] No files found for ", year_start, "–", year_end)
+  }
+
+  message("[", var_name, "] ", length(nc_files), " files (",
+          min(years_use), "–", max(years_use), ")")
+
+  # ── Align CRS once using first file ─────────────────────────────────────
+  r_probe         <- rast(nc_files[1], subds = var_name) 
+  ref_crs         <- crs(r_probe, proj = TRUE)
+  dist_aligned    <- st_transform(districts,    ref_crs)
+  subdist_aligned <- st_transform(subdistricts, ref_crs)
+  check_nc_range(r_probe, var_name)
+
+  # ── Process year by year ─────────────────────────────────────────────────
+  year_results <- lapply(seq_along(nc_files), function(i) {
+    yr <- years_use[i]
+    r  <- rast(nc_files[i], subds = var_name) |> crop_mask(boundary)
+
+    n_layers <- nlyr(r)
+    if (n_layers != 12) {
+      warning("[", var_name, "] Year ", yr, ": expected 12 layers, found ", n_layers)
+    }
+
+    # Extract per month (each layer = one calendar month)
+    lapply(seq_len(n_layers), function(mo) {
+      layer <- r[[mo]]
+      list(
+        district = data.frame(
+          year          = yr,
+          month         = mo,
+          name_col_dist = dist_aligned[[dist_col]],
+          value         = extract_stats(layer, dist_aligned)
+        ),
+        subdistrict = data.frame(
+          year              = yr,
+          month             = mo,
+          name_col_subdist  = subdist_aligned[[subdist_col]],
+          value             = extract_stats(layer, subdist_aligned)
+        )
+      )
+    })
+  })
+
+  # ── Flatten nested list (years × months) → flat list of month results ────
+  flat <- do.call(c, year_results)
+
+  dist_df    <- bind_rows(lapply(flat, `[[`, "district"))
+  subdist_df <- bind_rows(lapply(flat, `[[`, "subdistrict"))
+
+  # Restore original column names
+  names(dist_df)[names(dist_df) == "name_col_dist"]     <- dist_col
+  names(dist_df)[names(dist_df) == "value"]             <- var_name
+  names(subdist_df)[names(subdist_df) == "name_col_subdist"] <- subdist_col
+  names(subdist_df)[names(subdist_df) == "value"]           <- var_name
+
+  list(district = dist_df, subdistrict = subdist_df)
+}
+```
+
+## Load Boundaries
+
+```{r boundaries}
+message("Loading boundaries...")
+
+districts    <- st_read(DISTRICT_SHP,    quiet = TRUE)
+subdistricts <- st_read(SUBDISTRICT_SHP, quiet = TRUE)
+
+message("Districts    : ", nrow(districts),    " | cols: ", paste(names(districts), collapse = ", "))
+message("Subdistricts : ", nrow(subdistricts), " | cols: ", paste(names(subdistricts), collapse = ", "))
+# ⚠ Check subdistrict output above and update SUBDIST_NAME_COL in Config if needed
+
+# Province boundary (dissolved) → used for crop/mask
+kaltim_boundary <- st_union(districts) |> vect()
+```
+
+## Pallete Registry
+
+```{r pallette color}  
+PAL <- list(
+  precip = list(tmap = "Blues",  direction =  1, label = "Δ Precip (mm/month)"),
+  pdsi   = list(tmap = "BrBG", midpoint = 0, style = "cont", ...),
+  soil   = list(tmap = "YlGnBu", style = "quantile", n = 7, ...),
+  aet    = list(tmap = "YlGn",  direction =  1, label = "Δ AET (mm/month)"),
+  pet    = list(tmap = "YlOrRd",  direction = -1, label = "Δ PET (mm/month)"),
+  vpd    = list(tmap = "OrRd",  direction = -1, label = "Δ VPD (kPa)"),
+  def    = list(tmap = "YlOrBr",  direction = -1, label = "Δ Water Deficit (mm/month)"),
+  srad   = list(tmap = "PRGn",  direction =  1, label = "Δ Solar Radiation (W/m²)"),
+  tmin   = list(tmap = "PuBu",  direction = -1, label = "Δ T min (°C)"),
+  tmax   = list(tmap = "YlOrRd",  direction = -1, label = "Δ T max (°C)")
+)
+
+# ── Palette registry: change map extension ────────────────────────────────────
+PAL_CHANGE <- list(
+  precip = list(tmap = "RdBu",  direction =  1, label = "Δ Precip (mm/month)"),
+  pdsi   = list(tmap = "BrBG",  direction =  1, label = "Δ PDSI"),
+  soil   = list(tmap = "BrBG",  direction =  1, label = "Δ Soil Moisture (mm)"),
+  aet    = list(tmap = "PiYG",  direction =  1, label = "Δ AET (mm/month)"),
+  pet    = list(tmap = "RdBu",  direction = -1, label = "Δ PET (mm/month)"),
+  vpd    = list(tmap = "PuOr",  direction = -1, label = "Δ VPD (kPa)"),
+  def    = list(tmap = "RdBu",  direction = -1, label = "Δ Water Deficit (mm/month)"),
+  srad   = list(tmap = "PRGn",  direction =  1, label = "Δ Solar Radiation (W/m²)"),
+  tmin   = list(tmap = "RdBu",  direction = -1, label = "Δ T min (°C)"),
+  tmax   = list(tmap = "RdBu",  direction = -1, label = "Δ T max (°C)")
+)
+```
+
+------------------------------------------------------------------------
+
+## CHIRPS Monthly Precipitation
+
+- Source: GEE export (4 tiles × 132 months = 528 `.tif` files)\
+- Statistic: **area-weighted mean** (mm/month per district)
+
+### 1. Inventory tiles
+
+```{r chirps_inventory}
+chirps_files <- list.files(CHIRPS_DIR, pattern = "\\.tif$", full.names = TRUE)
+message("CHIRPS tiles found: ", length(chirps_files), " (expected 528)")
+
+# Build catalogue: extract tile label and YYYY_MM from filenames
+# Assumes naming: Precip_{tile}_{YYYY_MM}.tif (e.g., Precip_NW_2015_01.tif)
+chirps_cat <- data.frame(path = chirps_files) |>
+  mutate(
+    fname      = basename(path),
+    tile       = sub(".*_(NW|NE|SW|SE)_.*",    "\\1", fname),
+    year_month = sub(".*_(\\d{4}_\\d{2})\\.tif$", "\\1", fname),
+    year       = as.integer(substr(year_month, 1, 4)),
+    month      = as.integer(substr(year_month, 6, 7))
+  ) |>
+  filter(year >= YEAR_START, year <= YEAR_END) |>
+  arrange(year, month, tile)
+
+# Verify 4 tiles per month
+tile_check <- chirps_cat |>
+  count(year_month) |>
+  filter(n != 4)
+
+if (nrow(tile_check) > 0) {
+  warning("Months with missing tiles: ", paste(tile_check$year_month, collapse = ", "))
+} else {
+  message("✓ All ", n_distinct(chirps_cat$year_month),
+          " months have exactly 4 tiles.")
+}
+```
+
+### 2. Align CRS (once, before loop)
+
+```{r crs}
+# Use a sample raster to read CRS — no need to re-transform inside the loop
+sample_r         <- rast(chirps_cat$path[1])
+ref_crs_chirps   <- crs(sample_r, proj = TRUE)
+
+dist_chirps    <- st_transform(districts,    ref_crs_chirps)
+subdist_chirps <- st_transform(subdistricts, ref_crs_chirps)
+
+message("CHIRPS CRS   : ", ref_crs_chirps)
+message("District CRS : ", st_crs(dist_chirps)$proj4string)
+```
+
+### 3. Extract per month
+
+```{r extract per month}
+month_list <- sort(unique(chirps_cat$year_month))
+message("Extracting ", length(month_list), " months × 2 admin levels...")
+
+chirps_results <- lapply(month_list, function(ym) {
+
+  files   <- chirps_cat |> filter(year_month == ym) |> pull(path)
+  mosaic_r <- mosaic_tiles(files) |> crop_mask(kaltim_boundary)
+
+  yr <- as.integer(substr(ym, 1, 4))
+  mo <- as.integer(substr(ym, 6, 7))
+
+  list(
+    district = data.frame(
+      year           = yr,
+      month          = mo,
+      nama_kab       = dist_chirps[[DIST_NAME_COL]],
+      precip_mean_mm = extract_stats(mosaic_r, dist_chirps)
+    ),
+    subdistrict = data.frame(
+      year           = yr,
+      month          = mo,
+      nama_kec       = subdist_chirps[[SUBDIST_NAME_COL]],
+      precip_mean_mm = extract_stats(mosaic_r, subdist_chirps)
+    )
+  )
+})
+
+message("✓ Extraction complete.")
+```
+
+### 4. Assemble & save
+
+```{r}
+chirps_dist_df    <- bind_rows(lapply(chirps_results, `[[`, "district"))    |>
+  arrange(year, month, nama_kab) |>
+  mutate(precip_mean_mm = round(precip_mean_mm, 2))
+
+chirps_subdist_df <- bind_rows(lapply(chirps_results, `[[`, "subdistrict")) |>
+  arrange(year, month, nama_kec) |>
+  mutate(precip_mean_mm = round(precip_mean_mm, 2))
+
+dir.create(OUT_CSV, recursive = TRUE, showWarnings = FALSE)
+write_csv(chirps_dist_df,    file.path(OUT_CSV, "chirps_district_monthly.csv"))
+write_csv(chirps_subdist_df, file.path(OUT_CSV, "chirps_subdistrict_monthly.csv"))
+
+message("chirps_district_monthly.csv    : ", nrow(chirps_dist_df),    " rows")
+message("chirps_subdistrict_monthly.csv : ", nrow(chirps_subdist_df), " rows")
+# Expected: 132 × n_districts and 132 × n_subdistricts rows
+```
+
+### 5. Quick map check
+
+```{r}
+# Mean annual precipitation per district (averaged across all months and years)
+chirps_map_df <- chirps_dist_df |>
+  group_by(nama_kab) |>
+  summarise(mean_annual_precip = mean(precip_mean_mm, na.rm = TRUE) * 12, .groups = "drop")
+
+dist_chirps_map <- dist_chirps |>
+  left_join(chirps_map_df, by = "nama_kab")
+
+tm_shape(dist_chirps_map) +
+  tm_fill("mean_annual_precip",
+          palette   = "Blues",
+          title     = "Mean Annual\nPrecipitation (mm)",
+          style     = "quantile", n = 5) +
+  tm_borders(col = "white", lwd = 0.4) +
+  tm_layout(main.title  = "CHIRPS — Mean Annual Precipitation per District (2015–2025)",
+            legend.outside = TRUE)
+```
+
+### 6. Seasonal pattern check
+
+```{r}
+chirps_dist_df |>
+  group_by(month) |>
+  summarise(
+    mean_precip = mean(precip_mean_mm, na.rm = TRUE),
+    .groups     = "drop"
+  ) |>
+  ggplot(aes(x = factor(month), y = mean_precip)) +
+  geom_col(fill = "steelblue") +
+  labs(
+    title = "CHIRPS — Mean Monthly Precipitation across Kaltim Districts (2015–2025)",
+    x     = "Month",
+    y     = "Precipitation (mm/month)"
+  ) +
+  theme_minimal()
+```
+
+```{r heatmaps}
+# ── Province-level aggregate (mean across all districts per month-year) ────────
+chirps_prov <- chirps_dist_df |>
+  group_by(year, month) |>
+  summarise(precip_mm = mean(precip_mean_mm, na.rm = TRUE), .groups = "drop") |>
+  mutate(month_fct = factor(month, levels = 1:12, labels = month.abb))
+
+# ── p2 / p98 for fill limits (avoids single extreme month distorting scale) ───
+p_lo <- quantile(chirps_prov$precip_mm, 0.02, na.rm = TRUE)
+p_hi <- quantile(chirps_prov$precip_mm, 0.98, na.rm = TRUE)
+
+# ── Plot ───────────────────────────────────────────────────────────────────────
+ggplot(chirps_prov,
+       aes(x = factor(year), y = month_fct, fill = precip_mm)) +
+  geom_tile(color = "white", linewidth = 0.5) +
+  scale_fill_distiller(
+    palette   = "Blues",
+    direction = 1,                          # light = low, dark = high
+    limits    = c(p_lo, p_hi),
+    oob       = scales::squish,             # clamp outliers to palette ends
+    name      = "mm / month",
+    guide     = guide_colorbar(barheight = 8, barwidth = 0.8)
+  ) +
+  scale_y_discrete(limits = rev) +          # Jan at top, Dec at bottom
+  labs(
+    title    = "CHIRPS Monthly Precipitation — East Kalimantan",
+    subtitle = "Province mean across districts · 2015–2025",
+    x        = NULL,
+    y        = NULL
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    panel.grid      = element_blank(),
+    axis.text.x     = element_text(size = 10, angle = 0),
+    axis.text.y     = element_text(size = 10),
+    legend.position = "right",
+    plot.title      = element_text(face = "bold", size = 13),
+    plot.subtitle   = element_text(color = "grey45", size = 10, margin = margin(b = 8))
+  )
+```
+
+```{r monthly anomaly}
+# ── Climatological mean: one value per calendar month (across all years) ──────
+clim_mean <- chirps_prov |>
+  group_by(month) |>
+  summarise(clim_mm = mean(precip_mm, na.rm = TRUE), .groups = "drop")
+
+chirps_anom <- chirps_prov |>
+  left_join(clim_mean, by = "month") |>
+  mutate(anomaly_mm = precip_mm - clim_mm)
+
+# ── Symmetric limits centred at 0 ─────────────────────────────────────────────
+anom_lim <- quantile(abs(chirps_anom$anomaly_mm), 0.98, na.rm = TRUE)
+
+# ── Plot ───────────────────────────────────────────────────────────────────────
+ggplot(chirps_anom,
+       aes(x = factor(year), y = month_fct, fill = anomaly_mm)) +
+  geom_tile(color = "white", linewidth = 0.5) +
+  scale_fill_distiller(
+    palette   = "BrBG",
+    direction = 1,                          # brown = dry anomaly, teal = wet
+    limits    = c(-anom_lim, anom_lim),     # symmetric around 0
+    oob       = scales::squish,
+    name      = "Anomaly\n(mm / month)",
+    guide     = guide_colorbar(barheight = 8, barwidth = 0.8)
+  ) +
+  scale_y_discrete(limits = rev) +
+  geom_text(                                # optional: show anomaly values
+    aes(label = round(anomaly_mm, 0)),
+    size = 2.5, color = "grey20"
+  ) +
+  labs(
+    title    = "CHIRPS Precipitation Anomaly — East Kalimantan",
+    subtitle = "Departure from 2015–2025 monthly climatological mean",
+    x        = NULL,
+    y        = NULL
+  ) +
+  theme_minimal(base_size = 12) +
+  theme(
+    panel.grid      = element_blank(),
+    axis.text.x     = element_text(size = 10),
+    axis.text.y     = element_text(size = 10),
+    legend.position = "right",
+    plot.title      = element_text(face = "bold", size = 13),
+    plot.subtitle   = element_text(color = "grey45", size = 10, margin = margin(b = 8))
+  )
+```
+
+```{r facet by district}
+ggplot(
+  chirps_dist_df |>
+    mutate(month_fct = factor(month, levels = 1:12, labels = month.abb)),
+  aes(x = factor(year), y = month_fct, fill = precip_mean_mm)
+) +
+  geom_tile(color = "white", linewidth = 0.3) +
+  scale_fill_distiller(palette = "Blues", direction = 1, name = "mm/month") +
+  scale_y_discrete(limits = rev) +
+  facet_wrap(~ nama_kab, ncol = 4) +
+  labs(title = "CHIRPS Monthly Precipitation per District — 2015–2025",
+       x = NULL, y = NULL) +
+  theme_minimal(base_size = 9) +
+  theme(
+    panel.grid      = element_blank(),
+    axis.text.x     = element_text(angle = 45, hjust = 1, size = 7),
+    strip.text      = element_text(face = "bold", size = 8),
+    legend.position = "bottom"
+  )
+
+```
+
+------------------------------------------------------------------------
+
+## TerraClimate Variables
+
+- Source: downloaded `.nc` files, one file per variable per year\
+- Variables: `pdsi`, `soil`, `aet`, `pet`, `vpd`, `def`, `srad`, `tmin`, `tmax`
+- Statistic: **area-weighted mean** per district per month
+
+### 1. Extract all variables
+
+```{r tc extract}
+tc_results <- lapply(TC_VARS, function(v) {
+  extract_terraclimate_var(
+    var_name    = v,
+    nc_dir      = TC_DIR,
+    districts   = districts,
+    subdistricts= subdistricts,
+    boundary    = kaltim_boundary
+  )
+})
+names(tc_results) <- TC_VARS
+message("✓ TerraClimate extraction complete for: ", paste(TC_VARS, collapse = ", "))
+```
+
+### 2. Merge variables & save
+
+```{r tc dist monthly save}
+# Join all variables on year + month + district name
+# Using Reduce + left_join avoids writing six separate merge calls
+tc_dist_df <- Reduce(
+  function(a, b) left_join(a, b, by = c("year", "month", DIST_NAME_COL)),
+  lapply(TC_VARS, function(v) tc_results[[v]]$district)
+) |>
+  arrange(year, month, !!sym(DIST_NAME_COL)) |>
+  mutate(across(all_of(TC_VARS), ~ round(.x, 4)))
+
+write_csv(tc_dist_df,    file.path(OUT_CSV, "terraclimate_district_monthly.csv"))
+message("terraclimate_district_monthly.csv    : ", nrow(tc_dist_df),    " rows")
+```
+
+```{r tc subdist monthly save}
+tc_subdist_df <- Reduce(
+  function(a, b) left_join(a, b, by = c("year", "month", SUBDIST_NAME_COL)),
+  lapply(TC_VARS, function(v) tc_results[[v]]$subdistrict)
+) |>
+  arrange(year, month, !!sym(SUBDIST_NAME_COL)) |>
+  mutate(across(all_of(TC_VARS), ~ round(.x, 4)))
+
+write_csv(tc_subdist_df, file.path(OUT_CSV, "terraclimate_subdistrict_monthly.csv"))
+message("terraclimate_subdistrict_monthly.csv : ", nrow(tc_subdist_df), " rows")
+```
+
+### 3. Range validation
+
+```{r range check}
+# Verify that scale factors were applied correctly.
+# If values look implausible (e.g., pdsi in the thousands, vpd > 100),
+# terra did NOT auto-apply the scale_factor — you will need to apply manually.
+message("TerraClimate district-level variable ranges:")
+
+tc_dist_df |>
+  summarise(across(all_of(TC_VARS), list(
+    min  = ~ round(min(.x,  na.rm = TRUE), 3),
+    mean = ~ round(mean(.x, na.rm = TRUE), 3),
+    max  = ~ round(max(.x,  na.rm = TRUE), 3)
+  ))) |>
+  pivot_longer(everything(),
+               names_to  = c("variable", ".value"),
+               names_sep = "_(?=[^_]+$)") |>
+  print()
+```
+
+```{r NA check}
+# NA check — a variable with unexpected NAs may indicate a missing .nc file
+message("NA counts per variable:")
+tc_dist_df |>
+  summarise(across(all_of(TC_VARS), ~ sum(is.na(.)))) |>
+  print()
+```
+
+### 4. Quick map check
+
+```{r map check}
+# Example: mean annual soil moisture per district
+soil_map_df <- tc_dist_df |>
+  group_by(!!sym(DIST_NAME_COL)) |>
+  summarise(mean_soil = mean(soil, na.rm = TRUE), .groups = "drop")
+
+dist_tc_map <- districts |>
+  st_transform(4326) |>
+  left_join(soil_map_df, by = DIST_NAME_COL)
+
+tm_shape(dist_tc_map) +
+  tm_fill("mean_soil",
+          palette = "YlOrBr",
+          title   = "Soil Moisture (mm)",
+          style   = "quantile", n = 5) +
+  tm_borders(col = "white", lwd = 0.4) +
+  tm_layout(main.title   = "TerraClimate — Mean Soil Moisture per District (2015–2025)",
+            legend.outside = TRUE)
+```
+
+------------------------------------------------------------------------
+
+## Snapshot Spatial Data (GeoTiff)
+
+```{r snapshot tiff}
+ref_r <- make_ref_raster(districts, res_deg = REF_RES_DEG)
+ref_r
+```
+
+```{r ref check}
+cat(crs(ref_r, proj = FALSE))     
+cat(crs(ref_r, proj = TRUE))      
+message("Extent : ", as.character(ext(ref_r)))
+message("Res    : ", res(ref_r)[1], "° × ", res(ref_r)[2], "°")
+message("nrow × ncol : ", nrow(ref_r), " × ", ncol(ref_r))
+```
+
+### Terra Climate
+
+```{r snapshot tc}
+message("\n── Snapshot ", SNAPSHOT_YEAR, " — TerraClimate ──")
+
+for (v in TC_VARS) {
+  mean_df <- annual_mean_district(tc_dist_df, v, SNAPSHOT_YEAR)
+
+  save_as_tif(
+    value_df    = mean_df,
+    value_col   = v,
+    districts_sf = districts,
+    ref_raster  = ref_r,
+    out_path    = file.path(OUT_TIF, paste0("snapshot_", v, "_", SNAPSHOT_YEAR, ".tif"))
+  )
+}
+```
+
+### CHIRPS
+
+```{r snapshot chirps}
+message("\n── Snapshot ", SNAPSHOT_YEAR, " — CHIRPS ──")
+chirps_mean_2023 <- annual_mean_district(
+  chirps_dist_df |> rename(precip = precip_mean_mm),
+  var      = "precip",
+  year_sel = SNAPSHOT_YEAR
+)
+
+save_as_tif(
+  value_df    = chirps_mean_2023,
+  value_col   = "precip",
+  districts_sf = districts,
+  ref_raster  = ref_r,
+  out_path    = file.path(OUT_TIF, paste0("snapshot_precip_", SNAPSHOT_YEAR, ".tif"))
+)
+```
+
+```{r change maps}
+change_suffix <- paste0(
+  min(YEARS_BEFORE), "-", max(YEARS_BEFORE),
+  "_vs_",
+  min(YEARS_AFTER),  "-", max(YEARS_AFTER)
+)
+
+message("\n── Change maps: ", change_suffix, " — TerraClimate ──")
+
+for (v in TC_VARS) {
+  chg_df <- compute_change(tc_dist_df, v)  |>
+    select(nama_kab, change)
+
+  save_as_tif(
+    value_df    = chg_df,
+    value_col   = "change",
+    districts_sf = districts,
+    ref_raster  = ref_r,
+    out_path    = file.path(OUT_TIF, paste0("change_", v, "_", change_suffix, ".tif")),
+    # Change values bisa negatif → pastikan float signed
+    datatype    = "FLT4S"
+  )
+}
+```
+
+```{r}
+tif_files <- list.files(OUT_TIF, pattern = "\\.tif$", full.names = TRUE)
+
+tif_check <- data.frame(
+  file      = basename(tif_files),
+  size_kb   = round(file.size(tif_files) / 1024, 1),
+  stringsAsFactors = FALSE
+) |>
+  mutate(
+    type   = ifelse(grepl("^snapshot", file), "snapshot", "change"),
+    var    = sub("^(snapshot|change)_(\\w+?)_.*\\.tif$", "\\2", file),
+    ok     = size_kb > 0
+  ) |>
+  arrange(type, var)
+
+message("\n── File TIF yang tersimpan ──")
+print(tif_check, row.names = FALSE)
+
+if (any(!tif_check$ok)) {
+  warning("File berukuran 0 KB ditemukan — cek district join dan value_col.")
+} else {
+  message("✓ Semua ", nrow(tif_check), " file tersimpan dengan benar.")
+}
+```
+
+------------------------------------------------------------------------
+
+## Save Spatial Objects (RDS)
+
+```{r save csv rds}
+# Save joined sf objects for use in subsequent analyses
+# Append to existing covariates.RDS from 01_extract_rst.qmd
+
+# Load existing covariate shapefile and topographic covariates
+existing_rds <- file.path(OUT_RDS, "covariates.RDS")
+existing_topo <- file.path(OUT_CSV, "topo_district_means.csv")
+
+if (file.exists(existing_rds)) {
+  
+  if(file.exists(existing_topo)) {
+    topo_means <- read_csv(existing_topo)
+    topo_means <- topo_means |> select(nama_kab, elevation_mean_m, twi_mean)
+    covariates_csv <- chirps_dist_df |>
+      group_by(nama_kab) |>
+      left_join(topo_means, by = "nama_kab")
+    
+    covariates_csv <- covariates_csv |>
+      group_by(nama_kab) |>
+      left_join(tc_dist_df, by  = c("year", "month", "nama_kab"))
+    
+    write_csv(covariates_csv, file.path(OUT_CSV, "covariates.csv"))
+    message("✓ covariates.csv updated with CHIRPS + TerraClimate.")
+  } else {
+    stop("topo_district_means.csv not found — run 01_extract_rst.qmd first.")
+  }
+
+  covariate_shp <- readRDS(existing_rds)
+
+  # Append mean annual CHIRPS precipitation
+  chirps_annual_kab <- chirps_dist_df |>
+    group_by(nama_kab) |>
+    summarise(precip_mean_annual = mean(precip_mean_mm, na.rm = TRUE) * 12,
+              .groups = "drop")
+
+  # Append mean TerraClimate values across full period
+  tc_mean_kab <- tc_dist_df |>
+    group_by(!!sym(DIST_NAME_COL)) |>
+    summarise(across(all_of(TC_VARS), ~ mean(.x, na.rm = TRUE)), .groups = "drop") |>
+    rename_with(~ paste0(.x, "_mean"), all_of(TC_VARS))
+
+  covariate_shp <- covariate_shp |>
+    left_join(chirps_annual_kab, by = "nama_kab") |>
+    left_join(tc_mean_kab,       by = setNames(DIST_NAME_COL, "nama_kab"))
+
+  saveRDS(covariate_shp, existing_rds)
+  message("✓ covariates.RDS updated with CHIRPS + TerraClimate means.")
+  message("  Columns: ", paste(names(covariate_shp), collapse = ", "))
+
+} else {
+  message("covariates.RDS not found — run 01_extract_rst.qmd first.")
+}
+```

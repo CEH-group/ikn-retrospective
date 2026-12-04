@@ -1,0 +1,154 @@
+# Integration of Random and Fixed Effects 
+
+This chapter fuses the **best spatio-temporal random effect structure from Chapter 5** with the **selected covariates from the previous chapter** to assess how much explanatory and predictive gain environmental and climatic drivers contribute once spatial and temporal autocorrelation are explicitly modeled.
+
+Beyond benchmarking `Null`, `Fixed-Only`, `RE-Only`, `RE + Full Covariates`, and `RE + Parsimonious Covariates`, run a **drop-one check with RE active** to diagnose potential *spatial/temporal confounding* (identifying covariates that appeared strong without RE but become redundant after spatial-temporal random effects absorb structured variation).
+
+```{r setup-ch10}
+source("R/00_setup_and_prep.R")
+source("R/02_inla_gof_helpers.R")
+source("R/03_re_selection_helpers.R")
+source("R/05_ikn_and_predict_helpers.R")
+
+master      <- readRDS("outputs/data/master_panel.rds")
+step10_comb <- readRDS("outputs/data/step10_re_plus_cov.rds")
+```
+
+## Goodness-of-fit comparison: Null vs. Fixed-Only vs. RE-Only vs. RE + Covariates
+
+::: {.panel-tabset}
+
+### Malaria - GoF table
+
+```{r tbl-comb-mal}
+fmt_tbl(
+  step10_comb$malaria$gof |> dplyr::select(model_id, model_label, dic, delta_dic, waic, delta_waic, lms, mae, rmse),
+  caption = "Integration of Best Spatio-Temporal RE + Selected Covariates — Malaria",
+  digits = 2
+)
+```
+
+### Malaria - Drop-One Check with RE Active (*Confounding Check*)
+
+```{r tbl-redrop-mal}
+fmt_tbl(
+  step10_comb$malaria$drop_with_re_gof |> dplyr::select(model_label, dic, waic, delta_waic_vs_base, lms),
+  caption = "Drop-One Covariate Diagnostic with Spatio-Temporal RE Active — Malaria",
+  digits = 2
+)
+```
+
+### Dengue - GoF table
+
+```{r tbl-comb-den}
+fmt_tbl(
+  step10_comb$dengue$gof |> dplyr::select(model_id, model_label, dic, delta_dic, waic, delta_waic, lms, mae, rmse),
+  caption = "Integration of Best Spatio-Temporal RE + Selected Covariates — Dengue",
+  digits = 2
+)
+```
+
+### Dengue - Drop-One Check with RE Active (*Confounding Check*)
+```{r tbl-redrop-den}
+fmt_tbl(
+  step10_comb$dengue$drop_with_re_gof |> dplyr::select(model_label, dic, waic, delta_waic_vs_base, lms),
+  caption = "Drop-One Covariate Diagnostic with Spatio-Temporal RE Active — Dengue",
+  digits = 2
+)
+```
+
+:::
+
+## Fixed-Effect IRRs & Fit Diagnostics (`GHRmodel`)
+
+::: {.panel-tabset}
+
+### Malaria - IRR Table & Forest Plot
+
+```{r tbl-irr-comb-mal}
+fmt_tbl(step10_comb$malaria$best_irr, caption = paste0("Fixed-Effect IRRs for Best Step 10 Model (", step10_comb$malaria$best_label, ") — Malaria"), digits = 3)
+```
+
+```{r fig-coef-comb-mal, fig.height=5.5}
+if (!is.null(step10_comb$malaria$ghr_models)) {
+  GHRmodel::plot_coef_lin(
+    models = step10_comb$malaria$ghr_models,
+    mod_id = step10_comb$malaria$best_model_id,
+    exp = TRUE,
+    title = "Malaria — IRR Forest Plot (Best RE + Covariates Model, Step 10)"
+  )
+}
+```
+
+### Malaria - Fitted vs. Observed
+
+```{r fig-fit-comb-mal, fig.height=7}
+if (!is.null(step10_comb$malaria$ghr_models)) {
+  GHRmodel::plot_fit(
+    models = step10_comb$malaria$ghr_models,
+    mod_id = step10_comb$malaria$best_model_id,
+    time = "date",
+    group = "district_name",
+    ci = TRUE,
+    title = "Malaria — Posterior Fitted Values vs. Observed Cases (RE + Covariates)"
+  )
+}
+```
+
+### Dengue - IRR Table & Forest Plot
+
+```{r tbl-irr-comb-den}
+fmt_tbl(step10_comb$dengue$best_irr, caption = paste0("Fixed-Effect IRRs for Best Step 10 Model (", step10_comb$dengue$best_label, ") — Dengue"), digits = 3)
+```
+
+```{r fig-coef-comb-den, fig.height=5.5}
+if (!is.null(step10_comb$dengue$ghr_models)) {
+  GHRmodel::plot_coef_lin(
+    models = step10_comb$dengue$ghr_models,
+    mod_id = step10_comb$dengue$best_model_id,
+    exp = TRUE,
+    title = "Dengue — IRR Forest Plot (Best RE + Covariates Model, Step 10)"
+  )
+}
+```
+
+### Dengue - Fitted vs. Observed
+
+```{r fig-fit-comb-den, fig.height=7}
+if (!is.null(step10_comb$dengue$ghr_models)) {
+  GHRmodel::plot_fit(
+    models = step10_comb$dengue$ghr_models,
+    mod_id = step10_comb$dengue$best_model_id,
+    time = "date",
+    group = "district_name",
+    ci = TRUE,
+    title = "Dengue — Posterior Fitted Values vs. Observed Cases (RE + Covariates)"
+  )
+}
+```
+
+:::
+
+## Sensitivity Check: Separable vs. Space–Time Interaction RE + Covariates
+
+```{r tbl-sens-int}
+sens_rows <- list()
+for (nm in c("malaria", "dengue")) {
+  if (!is.null(step10_comb[[nm]]$interaction_sensitivity)) {
+    g <- step10_comb[[nm]]$interaction_sensitivity$gof |>
+      dplyr::mutate(outcome = tools::toTitleCase(nm)) |>
+      dplyr::select(outcome, model_label, dic, delta_dic, waic, delta_waic, lms)
+    sens_rows[[nm]] <- g
+  }
+}
+if (length(sens_rows) > 0) {
+  fmt_tbl(dplyr::bind_rows(sens_rows), caption = "Sensitivity Analysis: Adding District × Year Interaction RE Alongside Selected Covariates", digits = 2)
+}
+```
+
+## Summary
+
+- **Malaria — Best Model Without IKN:** **`r step10_comb$malaria$best_label`** retaining: `r paste(step10_comb$malaria$best_covs, collapse = ", ")`.
+- **Dengue — Best Model Without IKN:** **`r step10_comb$dengue$best_label`** retaining: `r paste(step10_comb$dengue$best_covs, collapse = ", ")`.
+
+These optimal environmental-spatiotemporal models serve as the exact **Without IKN** benchmark for testing the IKN policy hypothesis in Chapter 11.
